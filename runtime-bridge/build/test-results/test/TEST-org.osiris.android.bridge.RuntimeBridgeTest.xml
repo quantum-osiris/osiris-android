@@ -1,8 +1,0 @@
-<?xml version="1.0" encoding="UTF-8"?>
-<testsuite name="org.osiris.android.bridge.RuntimeBridgeTest" tests="2" skipped="0" failures="0" errors="0" timestamp="2026-10-14T22:42:24.127Z" hostname="Stacey" time="0.114">
-  <properties/>
-  <testcase name="ProotCommandDispatcher rejects shell injection metacharacters" classname="org.osiris.android.bridge.RuntimeBridgeTest" time="0.109"/>
-  <testcase name="DualSubstrateHardwareDetector assigns 300s to Node Alpha and 1800s to Node Beta" classname="org.osiris.android.bridge.RuntimeBridgeTest" time="0.003"/>
-  <system-out><![CDATA[]]></system-out>
-  <system-err><![CDATA[]]></system-err>
-</testsuite>
