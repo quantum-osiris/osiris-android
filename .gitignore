@@ -17,3 +17,9 @@ build/
 
 # Gradle/AGP build outputs
 build/
+
+.env
+apikey.json
+
+.env
+apikey.json
