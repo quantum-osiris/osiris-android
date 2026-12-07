@@ -22,7 +22,7 @@ jobs:
       - name: Static governance & namespace hygiene check
         run: |
           ! git grep -n "com.example.osirisandroid" -- '*.kt' '*.java' '*.kts' '*.xml'
-          ! git grep -n "osiris-offline-draft-aes256-key"
+          ! git grep -n "osiris-offline-draft-aes256-key" -- '*.kt' '*.java' '*.kts' '*.xml'
 
       - uses: actions/setup-java@v4
         with:
@@ -30,6 +30,12 @@ jobs:
           java-version: "17"
 
       - uses: gradle/actions/setup-gradle@v4
+
+      - name: Accept Android SDK licenses
+        run: |
+          if [ -n "${ANDROID_HOME:-}" ] && [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          fi
 
       - name: Run JVM unit suites across modules
         run: ./gradlew :sdk:test :dnalang-adapter:test :governance:test :evidence:test :evaluation:test :runtime-bridge:test :execution:test :keyboard:test :demo:test :app:testDebugUnitTest --no-daemon
