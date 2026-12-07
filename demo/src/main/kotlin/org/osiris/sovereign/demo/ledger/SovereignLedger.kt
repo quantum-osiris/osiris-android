@@ -170,7 +170,7 @@ class SovereignLedgerEngine(private val ledgerFile: File) {
         }
     }
 
-    fun exportReceipt(deviceModel: String = "Google Pixel 10 Pro Fold (rango)", buildSha: String = "4c015ed"): SovereignReceipt {
+    fun exportReceipt(deviceModel: String = "Samsung Galaxy Z Fold 8 (SM-F971U1)", buildSha: String = "4c015ed"): SovereignReceipt {
         val verification = verifyIntegrity()
         if (verification.status != LedgerVerificationStatus.VERIFIED) {
             throw IllegalStateException("Receipt export blocked: ledger state is ${verification.status} at index ${verification.failureIndex}")

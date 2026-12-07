@@ -70,7 +70,6 @@ class LocalExecutionAdapter(
         )
         val dnaSource = """
             ORGANISM OsirisLocalTask {
-                THETA_LOCK = ${SubstrateInvariants.THETA_LOCK_DEG}
                 GAMMA_FLOOR = ${SubstrateInvariants.GAMMA_FLOOR}
                 INTENT = "${intent.title}"
             }
@@ -89,7 +88,7 @@ class LocalExecutionAdapter(
         val igniteEv = evidenceLedger.appendEvent(
             executionId = executionId,
             eventType = "IGNITE",
-            payload = "node=${profile.nodeRole}|horizon=${profile.temporalHorizonSeconds}s|theta=${SubstrateInvariants.THETA_LOCK_DEG}",
+            payload = "node=${profile.nodeRole}|horizon=${profile.temporalHorizonSeconds}s|provenance=LOCAL_SANDBOX_VALIDATED",
             timestampEpochMs = nowEpochMs
         )
         val learnEv = evidenceLedger.appendEvent(
@@ -108,7 +107,7 @@ class LocalExecutionAdapter(
 
         val replLines = listOf(
             "osiris::}{> /ignite",
-            "[${profile.nodeRole}] Initialized 11D CRSM Substrate (horizon=${profile.temporalHorizonSeconds}s, theta=${SubstrateInvariants.THETA_LOCK_DEG}, gamma_floor=${SubstrateInvariants.GAMMA_FLOOR})",
+            "[${profile.nodeRole}] Initialized 11D CRSM Substrate (horizon=${profile.temporalHorizonSeconds}s, gamma_floor=${SubstrateInvariants.GAMMA_FLOOR})",
             "osiris::}{> /learn 50",
             "[LEARN] Zero-backprop autopoietic evolution accepted: gamma=0.0310 <= ${SubstrateInvariants.GAMMA_FLOOR}",
             "osiris::}{> /dna \"${intent.title}\"",

@@ -18,8 +18,14 @@ build/
 # Gradle/AGP build outputs
 build/
 
+# Credentials never enter git or archives (Gate 0 / SYS-025)
 .env
+.env.*
+*.env
+!.env.example
 apikey.json
-
-.env
-apikey.json
+apikey*.json
+*.pem
+*.key
+__pycache__/
+*.pyc

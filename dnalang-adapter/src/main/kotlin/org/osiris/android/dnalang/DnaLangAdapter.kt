@@ -15,9 +15,7 @@ import kotlin.math.sqrt
  * Physical substrate invariants mandated by OSIRIS Sovereign Execution Contract.
  */
 object SubstrateInvariants {
-    const val THETA_LOCK_DEG: Double = 51.843
     const val GAMMA_FLOOR: Double = 0.0920
-    const val LAMBDA_PHI_KG: Double = 2.176435e-8
     const val GOLDEN_RATIO_PHI: Double = 1.618033988749895
     const val NODE_ALPHA_HORIZON_SEC: Double = 300.0
     const val NODE_BETA_HORIZON_SEC: Double = 1800.0
@@ -28,9 +26,7 @@ data class DnaGenomeAst(
     val genomeId: String,
     val sourceIntentDigest: String,
     val h8ManifoldVector: List<Double>,
-    val thetaLockDeg: Double = SubstrateInvariants.THETA_LOCK_DEG,
     val gammaCoherence: Double,
-    val lambdaPhiKg: Double = SubstrateInvariants.LAMBDA_PHI_KG,
     val nonSubstitutionVerified: Boolean,
     val canonicalDnaSource: String,
     val diagnostics: List<ValidationDiagnostic> = emptyList()
@@ -197,17 +193,15 @@ class DnaLangL0Validator {
                 )
             }
         }
-        request.parameters["theta_lock"]?.toDoubleOrNull()?.let { theta ->
-            if (abs(theta - SubstrateInvariants.THETA_LOCK_DEG) > 1e-3) {
-                diagnostics.add(
-                    ValidationDiagnostic(
-                        code = "WARN_THETA_DEVIATION",
-                        severity = "WARNING",
-                        message = "Requested theta ($theta) clamped to lock invariant ${SubstrateInvariants.THETA_LOCK_DEG}",
-                        fieldPath = "parameters.theta_lock"
-                    )
+        if (request.parameters.containsKey("theta_lock")) {
+            diagnostics.add(
+                ValidationDiagnostic(
+                    code = "SYS024_REFUTED_PARAMETER_IGNORED",
+                    severity = "WARNING",
+                    message = "Historical theta_lock parameter is refuted (SYS-024) and ignored by deterministic compiler.",
+                    fieldPath = "parameters.theta_lock"
                 )
-            }
+            )
         }
 
         return diagnostics
@@ -224,9 +218,7 @@ class DnaLangL0Validator {
 
         val canonicalDna = buildString {
             appendLine("genome::osiris_intent_${digest.take(12)} {")
-            appendLine("  theta_lock: ${SubstrateInvariants.THETA_LOCK_DEG};")
             appendLine("  gamma_floor: ${SubstrateInvariants.GAMMA_FLOOR};")
-            appendLine("  lambda_phi: ${SubstrateInvariants.LAMBDA_PHI_KG};")
             appendLine("  mode: \"${request.requestedMode}\";")
             appendLine("  intent_sha256: \"$digest\";")
             append("}")
@@ -236,9 +228,7 @@ class DnaLangL0Validator {
             genomeId = "dna-${digest.take(16)}",
             sourceIntentDigest = digest,
             h8ManifoldVector = h8,
-            thetaLockDeg = SubstrateInvariants.THETA_LOCK_DEG,
             gammaCoherence = gamma,
-            lambdaPhiKg = SubstrateInvariants.LAMBDA_PHI_KG,
             nonSubstitutionVerified = true,
             canonicalDnaSource = canonicalDna,
             diagnostics = diagnostics

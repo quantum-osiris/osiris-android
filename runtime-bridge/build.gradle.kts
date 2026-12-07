@@ -19,5 +19,6 @@ dependencies {
     api(project(":sdk"))
     api(project(":dnalang-adapter"))
     api(project(":governance"))
+    implementation(libs.kotlinx.serialization.json)
     testImplementation(libs.junit)
 }

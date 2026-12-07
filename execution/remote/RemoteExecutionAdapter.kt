@@ -89,7 +89,7 @@ class RemoteExecutionAdapter(
 
         val betaProfile = DualSubstrateHardwareDetector.detectProfile(overrideArch = "x86_64", overridePrefixEnv = null)
         val dnaValidation = DnaLangL0Validator.validateDnaSource(
-            dnaContent = "ORGANISM RemoteJob { THETA = ${SubstrateInvariants.THETA_LOCK_DEG} }",
+            dnaContent = "ORGANISM RemoteJob { HORIZON_SEC = ${SubstrateInvariants.NODE_BETA_HORIZON_SEC} }",
             observedCoherence = 0.0250,
             substitutionInvariantVerified = true
         )

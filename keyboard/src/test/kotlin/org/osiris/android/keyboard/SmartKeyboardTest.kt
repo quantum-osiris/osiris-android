@@ -10,7 +10,9 @@ import org.osiris.android.keyboard.ime.ImeCompositionSession
 import org.osiris.android.keyboard.privacy.EditorFieldMetadata
 import org.osiris.android.keyboard.privacy.PrivacyInputFilter
 import org.osiris.android.sdk.OsirisContractException
+import org.osiris.android.sdk.DispatchLifecyclePhase
 import org.osiris.android.sdk.OsirisErrorCode
+import org.osiris.android.sdk.VerifiedRuntimeAck
 
 class SmartKeyboardTest {
 
@@ -112,20 +114,41 @@ class SmartKeyboardTest {
     }
 
     @Test
-    fun `AT-IME-06 intent preview gate requires explicit confirmation before dispatch`() {
+    fun `AT-IME-06 intent preview gate uses acknowledged state machine and never claims dispatch before signed ACK`() {
         val session = ImeCompositionSession()
         val meta = session.activeFieldMetadata
         val preview = session.developerDeck.openIntentPreview(
-            draftText = "/dna \"Synthesize H8 Lock\"",
+            draftText = "organism Bell { gene entangle() on q0, q1 { helix q0; bond q0, q1; } }",
             fieldMetadata = meta,
             explicitUserTap = true
         )
         assertTrue(preview.awaitingExplicitConfirmTap)
-        assertFalse(preview.dispatchedToRuntime)
+        assertEquals(DispatchLifecyclePhase.PREVIEW_STAGED, preview.lifecyclePhase)
+        assertFalse(preview.isRuntimeAcknowledged)
 
+        // Confirm tap stages for dispatch, NEVER claiming runtime acknowledgement prematurely
         val confirmed = session.developerDeck.confirmIntentPreview()
         assertFalse(confirmed.awaitingExplicitConfirmTap)
-        assertTrue(confirmed.dispatchedToRuntime)
+        assertEquals(DispatchLifecyclePhase.CONFIRMED_AWAITING_DISPATCH, confirmed.lifecyclePhase)
+        assertFalse(confirmed.isRuntimeAcknowledged)
+
+        val inFlight = session.developerDeck.markDispatchInFlight()
+        assertEquals(DispatchLifecyclePhase.DISPATCHING, inFlight.lifecyclePhase)
+        assertFalse(inFlight.isRuntimeAcknowledged)
+
+        val ackKey = ByteArray(32) { (it + 3).toByte() }
+        val signedAck = VerifiedRuntimeAck.issueSignedAck(
+            hmacKey = ackKey,
+            executionId = "exec-${preview.previewIntent.taskId}",
+            taskId = preview.previewIntent.taskId,
+            intentDigestSha256 = preview.intentDigestSha256,
+            runtimeNodeId = "node_alpha",
+            transport = "loopback-8420",
+            ackTimestampEpochMs = 1_765_000_000_000L
+        )
+        val acked = session.developerDeck.recordVerifiedRuntimeAck(signedAck, ackKey)
+        assertEquals(DispatchLifecyclePhase.ACKED_BY_RUNTIME, acked.lifecyclePhase)
+        assertTrue(acked.isRuntimeAcknowledged)
     }
 
     @Test

@@ -3,8 +3,10 @@
     <application>
         <service
             android:name="org.osiris.android.keyboard.ime.OsirisSmartKeyboardService"
+            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenLayout|screenSize|smallestScreenSize|density|uiMode"
+            android:directBootAware="true"
             android:exported="true"
-            android:label="OSIRIS Smart Keyboard"
+            android:label="OSIRIS NEXUS IME"
             android:permission="android.permission.BIND_INPUT_METHOD">
             <intent-filter>
                 <action android:name="android.view.InputMethod" />

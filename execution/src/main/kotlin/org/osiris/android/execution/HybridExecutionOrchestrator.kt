@@ -27,6 +27,7 @@ import java.nio.charset.StandardCharsets
 import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
@@ -35,7 +36,7 @@ import javax.crypto.spec.SecretKeySpec
  * Persists task intents and journals in offline airplane mode and restores them across process restarts.
  */
 class EncryptedDraftStore(
-    rawKeyBytes: ByteArray = "osiris-offline-draft-aes256-key!".toByteArray(StandardCharsets.UTF_8).copyOf(32)
+    rawKeyBytes: ByteArray = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey().encoded
 ) {
     private val secretKey = SecretKeySpec(rawKeyBytes.copyOf(32), "AES")
     private val encryptedBlobs = ConcurrentHashMap<String, ByteArray>()

@@ -109,7 +109,7 @@ class IndependentEvaluatorEngine(
                     "shannon_entropy_bits" to entropy,
                     "wasserstein_2_phi" to w2,
                     "wdw_mutation_required" to if (w2 > 0.1) 1.0 else 0.0,
-                    "theta_lock_deg" to SubstrateInvariants.THETA_LOCK_DEG,
+                    "node_alpha_horizon_sec" to SubstrateInvariants.NODE_ALPHA_HORIZON_SEC,
                     "gamma_floor" to SubstrateInvariants.GAMMA_FLOOR
                 ),
                 limitations = listOf(
