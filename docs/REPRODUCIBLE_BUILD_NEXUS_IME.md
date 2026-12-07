@@ -52,7 +52,7 @@ osiris-adb shell ime enable org.osiris.android/.keyboard.ime.OsirisSmartKeyboard
 
 # 3. Execute on-device AndroidJUnit4 acceptance tests on physical Galaxy Z Fold8 hardware
 osiris-adb shell am instrument -w -r \
-  -e class com.example.osirisandroid.ime.NexusImePhysicalDeviceTest \
+  -e class org.osiris.android.app.ime.NexusImePhysicalDeviceTest \
   org.osiris.android.test/androidx.test.runner.AndroidJUnitRunner
 ```
 

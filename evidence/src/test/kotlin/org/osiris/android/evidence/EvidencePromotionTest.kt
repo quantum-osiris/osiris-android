@@ -225,7 +225,7 @@ class EvidencePromotionTest {
     @Test
     fun `DynamicEvidenceLedger maintains unbroken SHA-256 hash chain and Merkle root`() {
         val ledger = DynamicEvidenceLedger()
-        ledger.appendEvent("exec-1", "IGNITE", "theta=51.843", 1000L)
+        ledger.appendEvent("exec-1", "IGNITE", "stage=preflight", 1000L)
         ledger.appendEvent("exec-1", "LEARN", "gen=50", 2000L)
         ledger.appendEvent("exec-1", "DNA", "genome=G1", 3000L)
 

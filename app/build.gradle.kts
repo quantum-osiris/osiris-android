@@ -5,7 +5,7 @@ plugins {
 }
 
 android {
-    namespace = "com.example.osirisandroid"
+    namespace = "org.osiris.android.app"
     compileSdk = 36
     defaultConfig {
         applicationId = "org.osiris.android"

@@ -56,7 +56,7 @@ object PrivacyInputFilter {
 
     private val trustedOsirisPackages = setOf(
         "org.osiris.android",
-        "com.example.osirisandroid"
+        "org.osiris.android.app"
     )
 
     fun isSensitiveInputType(inputType: Int): Boolean {

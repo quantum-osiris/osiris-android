@@ -81,7 +81,7 @@ class HybridExecutionTest {
             taskId = "task-remote-303",
             createdAtEpochMs = 1_760_000_000_000L,
             title = "Remote QPU Simulation",
-            promptBody = "Execute 11D CRSM batch on Node Beta",
+            promptBody = "Execute governed simulator batch on Node Beta",
             adapterTarget = ExecutionAdapterType.REMOTE_CLOUD_WORKER,
             requestedCapabilities = listOf("net:authenticated", "exec:osiris-remote-worker")
         )
@@ -174,7 +174,7 @@ class HybridExecutionTest {
     fun `AT-PERF-04 streaming log backpressure handles 10,000 lines without OOM or frame drop`() {
         val buffer = BackpressureLogStreamBuffer(maxRetainedLines = 500)
         for (i in 1..10_000) {
-            buffer.ingestLine("[TELEMETRY] line=$i gamma=0.0310 theta=51.843")
+            buffer.ingestLine("[TELEMETRY] line=$i status=RUNNING")
         }
         assertEquals(10_000L, buffer.totalIngestedLines)
         val window = buffer.snapshotWindow()
