@@ -44,6 +44,6 @@ jobs:
       - name: Run deploy gate regression suite & generate CycloneDX SBOM
         run: |
           python3 -m venv /tmp/ci-venv
-          /tmp/ci-venv/bin/pip install --quiet pytest
+          /tmp/ci-venv/bin/pip install --quiet pytest "git+https://github.com/quantum-osiris/osiris-governance.git@91412450699f7d632382fa9b335a2fac8b540187"
           /tmp/ci-venv/bin/pytest -q devops/release-gates/test_deploy_gate.py
           /tmp/ci-venv/bin/python devops/signing/verify_provenance.py --write-sbom build/osiris-android-sbom.cdx.json
