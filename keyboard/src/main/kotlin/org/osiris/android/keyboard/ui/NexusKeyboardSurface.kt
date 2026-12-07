@@ -11,24 +11,32 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.text.Editable
 import android.text.TextUtils
+import android.text.TextWatcher
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
+import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.widget.TextView
+import org.osiris.android.execution.GapDisposition
 import org.osiris.android.keyboard.consumer.AccessibilityKeyDescriber
 import org.osiris.android.keyboard.consumer.KeyCenter
 import org.osiris.android.keyboard.consumer.KeyboardLocaleSubtype
 import org.osiris.android.keyboard.consumer.KeyboardThemeId
 import org.osiris.android.keyboard.consumer.SpacebarTrackpadController
 import org.osiris.android.keyboard.consumer.TouchPoint
+import org.osiris.android.keyboard.context.ContextScope
+import org.osiris.android.keyboard.context.EnhancePreset
 import org.osiris.android.keyboard.decks.AgentDeckAction
 import org.osiris.android.keyboard.decks.DeckId
 import org.osiris.android.keyboard.decks.DeckKeySpec
@@ -37,10 +45,16 @@ import org.osiris.android.keyboard.decks.LiteralIdentifierGuard
 import org.osiris.android.keyboard.decks.ModifierKind
 import org.osiris.android.keyboard.ime.ImeCompositionSession
 import org.osiris.android.keyboard.layout.KeyboardGeometrySpec
-import org.osiris.android.keyboard.layout.OneHandedDock
+import org.osiris.android.keyboard.settings.KeyboardPreferencesSnapshot
+import org.osiris.android.keyboard.settings.OperatingMode
+import org.osiris.android.keyboard.settings.SubstrateRouteMode
+import org.osiris.android.keyboard.window.ImeWindowMode
+import org.osiris.android.keyboard.window.ImeWindowUiState
 import org.osiris.android.sdk.DispatchLifecyclePhase
 import org.osiris.android.sdk.ExecutionAdapterType
+import kotlin.math.abs
 import kotlin.math.hypot
+import kotlin.math.roundToInt
 
 /**
  * Multi-point Glide / Swipe gesture container for consumer alpha rows.
@@ -82,11 +96,6 @@ class GlideAlphaGridLayout(
         setWillNotDraw(false)
     }
 
-    fun setTrailColor(colorHex: Int) {
-        trailPaint.color = colorHex
-        trailPaint.alpha = 215
-    }
-
     override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
         if (!canGlideProvider()) return false
         when (ev.actionMasked) {
@@ -116,7 +125,7 @@ class GlideAlphaGridLayout(
     }
 
     override fun onTouchEvent(ev: MotionEvent): Boolean {
-        if (!canGlideProvider()) return super.onTouchEvent(ev)
+        if (!isGliding) return super.onTouchEvent(ev)
         when (ev.actionMasked) {
             MotionEvent.ACTION_MOVE -> {
                 trailPoints.add(TouchPoint(ev.x, ev.y, ev.eventTime))
@@ -125,8 +134,9 @@ class GlideAlphaGridLayout(
                 return true
             }
             MotionEvent.ACTION_UP -> {
-                if (isGliding && trailPoints.size >= 2) {
-                    val centers = computeKeyCentersRelativeToGrid()
+                trailPoints.add(TouchPoint(ev.x, ev.y, ev.eventTime))
+                val centers = computeKeyCentersRelativeToGrid()
+                if (trailPoints.size >= 3 && centers.isNotEmpty()) {
                     onGlideCompleted(trailPoints.toList(), centers)
                 }
                 clearTrail()
@@ -158,57 +168,101 @@ class GlideAlphaGridLayout(
         val gridLoc = IntArray(2)
         getLocationOnScreen(gridLoc)
         val keyLoc = IntArray(2)
-        return registeredKeys.map { item ->
-            item.view.getLocationOnScreen(keyLoc)
-            val cx = (keyLoc[0] - gridLoc[0]) + item.view.width / 2f
-            val cy = (keyLoc[1] - gridLoc[1]) + item.view.height / 2f
-            KeyCenter(label = item.rawChar, centerX = cx, centerY = cy)
+        return registeredKeys.mapNotNull { reg ->
+            val v = reg.view
+            if (v.width <= 0 || v.height <= 0) return@mapNotNull null
+            v.getLocationOnScreen(keyLoc)
+            val cx = (keyLoc[0] - gridLoc[0]) + (v.width / 2f)
+            val cy = (keyLoc[1] - gridLoc[1]) + (v.height / 2f)
+            KeyCenter(label = reg.rawChar, centerX = cx, centerY = cy)
         }
     }
 }
 
 /**
- * High-performance, zero-jank ergonomic keyboard surface for OSIRIS NEXUS IME.
+ * OSIRIS NEXUS Keyboard v3 Surface (<1ms Native View Hierarchy).
  *
- * Eliminates full view-tree teardown on keystrokes: character taps, Shift/Caps, sticky
- * modifiers, suggestions, key previews, and CLI state updates mutate views in-place (`< 1 ms`).
+ * Implements:
+ * - Single 44dp Gboard-Style Adaptive Quick-Ribbon + OS InlineSuggestions chip slot (zero ClipboardManager polling)
+ * - In-Place +52dp Morphing Auto Enhance & Auto Advance inline bar (fixes `/enhance You` & never blocks keys)
+ * - Paginated 2-Page `[::]` Launcher Grid + `<I>` Text Editing D-Pad Deck
+ * - Six True Fold 8 Windowing Postures (80dp Clean Split Gutter, 16dp-Buffered Micro-Spine, Cover Standard,
+ *   One-Handed L/R with Side Rail, Draggable Pass-Through Floating Card, and External DeX Bar)
+ * - Bi-Directional Shift+Spacebar Cursor Trackpad + Reversible Left-Swipe Backspace Word-Delete
  */
 class NexusKeyboardSurface(
     context: Context,
     private val session: ImeCompositionSession,
+    private val getWindowUiState: () -> ImeWindowUiState,
+    private val getPreferences: () -> KeyboardPreferencesSnapshot,
+    private val getMorphState: () -> RibbonMorphState,
+    private val getMorphPreview: () -> MorphPreviewState,
+    private val getInlineSuggestionViews: () -> List<View>,
+    private val canUndoProvider: () -> Boolean,
+    private val onMorphStateChange: (RibbonMorphState) -> Unit,
+    private val onSelectWindowMode: (ImeWindowMode) -> Unit,
+    private val onToggleSplitSpine: () -> Unit,
+    private val onFlipOneHandedSide: () -> Unit,
+    private val onExitSpecialWindowMode: () -> Unit,
+    private val onFloatingDragDelta: (dxPx: Float, dyPx: Float) -> Unit,
+    private val onFloatingDragEnd: () -> Unit,
+    private val onCycleSubstrateRoute: () -> Unit,
+    private val onOpenAutoEnhance: () -> Unit,
+    private val onOpenAutoAdvance: () -> Unit,
+    private val onDraftInstructionChanged: (String) -> Unit,
+    private val onRunEnhanceRequest: (instruction: String, scope: ContextScope, preset: EnhancePreset) -> Unit,
+    private val onToggleEnhanceScope: () -> Unit,
+    private val onSelectPreset: (EnhancePreset) -> Unit,
+    private val onCommitReviewedResult: (String) -> Unit,
+    private val onUndoTap: () -> Unit,
+    private val onSwipeWordPreview: (wordCount: Int) -> Unit,
+    private val onSwipeWordCommit: (wordCount: Int) -> Unit,
+    private val onScrubSelectionTrackpad: (deltaSteps: Int, extendSelection: Boolean) -> Unit,
+    private val onPerformContextMenuAction: (menuId: Int) -> Unit,
+    private val onExplicitLearnClipboard: (rawText: String, isSensitiveExtra: Boolean) -> Unit,
+    private val onOpenSettingsActivity: () -> Unit,
     private val onRequestStructureRebuild: () -> Unit,
-    private val onCycleOneHanded: () -> Unit,
     private val onToggleVoiceMic: () -> Unit,
     private val onConfirmDispatchAsync: () -> Unit,
     private val onProbeDualNodesAsync: () -> Unit,
     private val onCancelDispatchAsync: () -> Unit,
-    private val getEditorImeOptions: () -> Int,
-    private val getOneHandedDock: () -> OneHandedDock
-) : LinearLayout(context) {
+    private val getEditorImeOptions: () -> Int
+) : FrameLayout(context) {
 
     private val uiHandler = Handler(Looper.getMainLooper())
-    private val trackpadController = SpacebarTrackpadController()
+    private val trackpadController = SpacebarTrackpadController(dpPerCursorStep = 12f)
 
     private var boundGeometry: KeyboardGeometrySpec? = null
+    private var boundWindowMode: ImeWindowMode? = null
+    private var boundSplitGutterDp: Int = -1
+    private var boundDualSpacebars: Boolean = true
+    private var boundShowNumberRow: Boolean = true
+    private var boundMorphState: RibbonMorphState? = null
     private var boundDeck: DeckId? = null
     private var boundLocale: KeyboardLocaleSubtype? = null
     private var boundTheme: KeyboardThemeId? = null
+    private var launcherPage: Int = 0
+    private var selectLatchedInTextEdit: Boolean = false
+    private var lastSpaceTapUptimeMs: Long = 0L
 
-    private val deckTabViews = LinkedHashMap<DeckId, TextView>()
     private val alphaKeyBindings = mutableListOf<Pair<String, TextView>>()
     private val stickyModifierViews = LinkedHashMap<ModifierKind, TextView>()
+    private val spacebarViews = mutableListOf<TextView>()
 
+    private lateinit var launcherBtn: TextView
     private lateinit var topStatusPill: TextView
     private lateinit var keyPreviewPill: TextView
-    private lateinit var localeChip: TextView
-    private lateinit var postureChip: TextView
+    private lateinit var centerRibbonStrip: LinearLayout
+    private lateinit var undoChip: TextView
     private lateinit var micChip: TextView
-    private lateinit var suggestionAndPrivacySlot: LinearLayout
-    private lateinit var cliHudSlot: LinearLayout
-    private lateinit var deckBodySlot: LinearLayout
-    private lateinit var shiftKeyView: TextView
-    private lateinit var codeToggleKeyView: TextView
-    private lateinit var spacebarView: TextView
+    private lateinit var enhanceChip: TextView
+    private lateinit var advanceChip: TextView
+    private lateinit var morphInlineContainer: LinearLayout
+    private var shiftKeyView: TextView? = null
+    private var codeToggleKeyView: TextView? = null
+    private var backspaceKeyView: TextView? = null
+    private var floatingCardContainer: LinearLayout? = null
+    private var floatingHandleLabel: TextView? = null
 
     private val clearKeyPreviewRunnable = Runnable {
         if (::keyPreviewPill.isInitialized) {
@@ -217,7 +271,6 @@ class NexusKeyboardSurface(
     }
 
     init {
-        orientation = VERTICAL
         layoutParams = ViewGroup.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
@@ -225,60 +278,92 @@ class NexusKeyboardSurface(
     }
 
     fun bindOrUpdate(geom: KeyboardGeometrySpec) {
+        val winState = getWindowUiState()
+        val prefs = getPreferences()
+        val morph = getMorphState()
         val structuralChange = boundGeometry != geom ||
+            boundWindowMode != winState.activeMode ||
+            boundSplitGutterDp != winState.splitGutterDp ||
+            boundDualSpacebars != prefs.dualSpacebars ||
+            boundShowNumberRow != prefs.showNumberRow ||
+            boundMorphState != morph ||
             boundDeck != session.activeDeck ||
             boundLocale != session.activeLocale ||
             boundTheme != session.activeTheme ||
             childCount == 0
 
         if (structuralChange) {
-            rebuildStructure(geom)
+            rebuildStructure(geom, winState, prefs, morph)
         } else {
+            updateFloatingOffsetIfNeeded(winState)
             refreshDynamicStateInPlace()
         }
     }
 
     fun refreshDynamicStateInPlace() {
+        if (childCount == 0 || !::topStatusPill.isInitialized) return
         val theme = session.activeTheme
-        if (childCount == 0) return
+        val prefs = getPreferences()
+        val morph = getMorphState()
+        val privacyBypass = session.currentPrivacyAssessment.isRedactedSensitiveField
+        val aiAllowed = !privacyBypass &&
+            prefs.operatingMode != OperatingMode.AIR_GAPPED_STRICT &&
+            prefs.substrateRouteMode != SubstrateRouteMode.AIR_GAPPED
 
-        // 1. Update deck tab active states
-        for ((deck, view) in deckTabViews) {
-            val active = deck == session.activeDeck
-            view.setTextColor(if (active) theme.backgroundHex else theme.primaryTextHex)
-            view.background = cardDrawable(
-                fillColor = if (active) theme.accentKeyHex else theme.keySurfaceHex,
-                radiusDp = 7,
-                strokeColor = if (active) null else subtleBorder(theme)
-            )
-        }
-
-        // 2. Dual-node live link pill (`α` + `β`)
-        val probe = session.lastNodeProbe
-        val routeTag = if (session.preferredAdapterTarget == ExecutionAdapterType.LOCAL_TERMUX) "@α" else "@β"
-        val alphaDot = if (probe.alphaEdgeBridgeOnline) "α●" else "α○"
-        val betaDot = if (probe.betaCliWorkerOnline) "β●" else "β○"
-        topStatusPill.text = "$routeTag $alphaDot $betaDot"
-        topStatusPill.setTextColor(
-            if (probe.alphaEdgeBridgeOnline || probe.betaCliWorkerOnline) theme.accentKeyHex else theme.secondaryTextHex
+        // 1. Launcher [::] button state
+        val gridOpen = morph == RibbonMorphState.LAUNCHER_GRID
+        launcherBtn.text = if (gridOpen) "✕" else "☷"
+        launcherBtn.setTextColor(if (gridOpen) theme.backgroundHex else theme.primaryTextHex)
+        launcherBtn.background = cardDrawable(
+            if (gridOpen) theme.accentKeyHex else theme.keySurfaceHex,
+            12,
+            if (gridOpen) null else subtleBorder(theme)
         )
 
-        localeChip.text = session.activeLocale.displayLabel
-        postureChip.text = when (getOneHandedDock()) {
-            OneHandedDock.NONE -> "⇄"
-            OneHandedDock.LEFT -> "⇤"
-            OneHandedDock.RIGHT -> "⇥"
+        // 2. Substrate Router Pill ([@β•α Auto] / 🔒 Bypass)
+        val probe = session.lastNodeProbe
+        val liveDots = buildString {
+            if (probe.betaCliWorkerOnline) append("•β")
+            if (probe.alphaEdgeBridgeOnline) append("•α")
         }
+        topStatusPill.text = if (privacyBypass) "🔒 Bypass" else "${prefs.substrateRouteMode.badge}$liveDots"
+        topStatusPill.setTextColor(if (!privacyBypass && aiAllowed) theme.accentKeyHex else theme.secondaryTextHex)
+
+        // 3. Undo & Mic & AI triggers
+        val showUndo = canUndoProvider() && !privacyBypass
+        undoChip.visibility = if (showUndo) View.VISIBLE else View.GONE
+
         val micActive = session.voiceEngine.isMicrophoneActive
-        micChip.text = if (micActive) "● REC" else "🎤"
+        micChip.text = if (micActive) "●" else "🎤"
+        micChip.isEnabled = !privacyBypass
         micChip.setTextColor(if (micActive) theme.backgroundHex else theme.primaryTextHex)
         micChip.background = cardDrawable(
             if (micActive) theme.accentKeyHex else theme.keySurfaceHex,
-            7,
+            12,
             subtleBorder(theme)
         )
 
-        // 3. Update alpha key labels in-place on Shift / CapsLock without rebuilding views!
+        val enhOpen = morph == RibbonMorphState.AUTO_ENHANCE_INLINE
+        enhanceChip.isEnabled = aiAllowed
+        enhanceChip.alpha = if (aiAllowed) 1f else 0.42f
+        enhanceChip.setTextColor(if (enhOpen) theme.backgroundHex else theme.accentKeyHex)
+        enhanceChip.background = cardDrawable(
+            if (enhOpen) theme.accentKeyHex else theme.keySurfaceHex,
+            12,
+            if (enhOpen) null else subtleBorder(theme)
+        )
+
+        val advOpen = morph == RibbonMorphState.AUTO_ADVANCE_INLINE
+        advanceChip.isEnabled = aiAllowed
+        advanceChip.alpha = if (aiAllowed) 1f else 0.42f
+        advanceChip.setTextColor(if (advOpen) theme.backgroundHex else theme.accentKeyHex)
+        advanceChip.background = cardDrawable(
+            if (advOpen) theme.accentKeyHex else theme.keySurfaceHex,
+            12,
+            if (advOpen) null else subtleBorder(theme)
+        )
+
+        // 4. Update alpha key labels in-place on Shift / CapsLock
         val upper = session.isShiftLatched || session.isCapsLock
         for ((rawCh, tv) in alphaKeyBindings) {
             val display = if (upper) rawCh.uppercase() else rawCh
@@ -288,380 +373,949 @@ class NexusKeyboardSurface(
             }
         }
 
-        // 4. Update sticky CTRL / ALT badges
+        // 5. Sticky CTRL / ALT badges
         stickyModifierViews[ModifierKind.CTRL]?.let { tv ->
             val on = session.stickyCtrlLatched
             tv.setTextColor(if (on) theme.backgroundHex else theme.primaryTextHex)
-            tv.background = cardDrawable(if (on) theme.accentKeyHex else theme.keySurfaceHex, 7, subtleBorder(theme))
+            tv.background = cardDrawable(if (on) theme.accentKeyHex else theme.keySurfaceHex, 8, subtleBorder(theme))
         }
         stickyModifierViews[ModifierKind.ALT]?.let { tv ->
             val on = session.stickyAltLatched
             tv.setTextColor(if (on) theme.backgroundHex else theme.primaryTextHex)
-            tv.background = cardDrawable(if (on) theme.accentKeyHex else theme.keySurfaceHex, 7, subtleBorder(theme))
+            tv.background = cardDrawable(if (on) theme.accentKeyHex else theme.keySurfaceHex, 8, subtleBorder(theme))
         }
 
-        // 5. Update bottom bar Shift / Deck toggle / Spacebar
-        if (::shiftKeyView.isInitialized) {
-            shiftKeyView.text = if (session.isCapsLock) "⇪" else "⇧"
-            shiftKeyView.setTextColor(if (session.isShiftLatched) theme.backgroundHex else theme.primaryTextHex)
-            shiftKeyView.background = cardDrawable(
-                if (session.isShiftLatched) theme.accentKeyHex else theme.keySurfaceHex,
+        // 6. Shift, Deck toggle & Spacebar labels
+        shiftKeyView?.let { sv ->
+            sv.text = when {
+                session.isCapsLock -> "⇪"
+                session.isShiftLatched -> "⬆"
+                else -> "⇧"
+            }
+            sv.setTextColor(if (session.isShiftLatched || session.isCapsLock) theme.backgroundHex else theme.primaryTextHex)
+            sv.background = cardDrawable(
+                if (session.isShiftLatched || session.isCapsLock) theme.accentKeyHex else theme.keySurfaceHex,
                 8,
                 subtleBorder(theme)
             )
         }
-        if (::codeToggleKeyView.isInitialized) {
-            codeToggleKeyView.text = if (session.activeDeck == DeckId.CONSUMER) "{ }" else "ABC"
-        }
-        if (::spacebarView.isInitialized) {
-            val targetLabel = if (session.preferredAdapterTarget == ExecutionAdapterType.LOCAL_TERMUX) "α·Edge" else "β·5070Ti"
-            spacebarView.text = "OSIRIS • ${session.activeLocale.displayLabel} • $targetLabel"
+        codeToggleKeyView?.text = if (session.activeDeck == DeckId.CONSUMER) "?123" else "ABC"
+        spacebarViews.forEachIndexed { idx, sb ->
+            sb.text = if (spacebarViews.size > 1) {
+                if (idx == 0) "${session.activeLocale.displayLabel} • Trackpad" else "OSIRIS"
+            } else {
+                "OSIRIS • ${session.activeLocale.displayLabel} • Slide cursor"
+            }
         }
 
-        // 6. Update privacy shield / suggestion + explicit paste strip
-        renderSuggestionAndPrivacySlot(theme)
-
-        // 7. Update interactive OSIRIS CLI & Intent Preview HUD drawer
-        renderCliHudDrawer(theme)
+        // 7. Center Ribbon Strip (InlineSuggestions + Offline Trie Predictions) & Inline Morph Bar
+        renderCenterRibbonStrip(theme, privacyBypass)
+        renderMorphInlineBar(theme)
+        updateFloatingOffsetIfNeeded(getWindowUiState())
     }
 
-    private fun rebuildStructure(geom: KeyboardGeometrySpec) {
+    private fun updateFloatingOffsetIfNeeded(winState: ImeWindowUiState) {
+        if (winState.activeMode != ImeWindowMode.FLOATING_DRAGGABLE) return
+        val card = floatingCardContainer ?: return
+        val lp = card.layoutParams as? FrameLayout.LayoutParams ?: return
+        val newLeft = winState.floatingOffsetXPx ?: dp(36)
+        val newTop = winState.floatingOffsetYPx ?: dp(64)
+        if (lp.leftMargin != newLeft || lp.topMargin != newTop) {
+            lp.leftMargin = newLeft
+            lp.topMargin = newTop
+            card.layoutParams = lp
+        }
+        floatingHandleLabel?.text = if (winState.isInDockSnapZone) "Release to dock keyboard" else "═══"
+    }
+
+    private fun rebuildStructure(
+        geom: KeyboardGeometrySpec,
+        winState: ImeWindowUiState,
+        prefs: KeyboardPreferencesSnapshot,
+        morph: RibbonMorphState
+    ) {
         boundGeometry = geom
+        boundWindowMode = winState.activeMode
+        boundSplitGutterDp = winState.splitGutterDp
+        boundDualSpacebars = prefs.dualSpacebars
+        boundShowNumberRow = prefs.showNumberRow
+        boundMorphState = morph
         boundDeck = session.activeDeck
         boundLocale = session.activeLocale
         boundTheme = session.activeTheme
 
         val theme = session.activeTheme
         removeAllViews()
-        deckTabViews.clear()
         alphaKeyBindings.clear()
         stickyModifierViews.clear()
+        spacebarViews.clear()
+        shiftKeyView = null
+        codeToggleKeyView = null
+        backspaceKeyView = null
+        floatingCardContainer = null
+        floatingHandleLabel = null
 
+        if (winState.activeMode == ImeWindowMode.FLOATING_DRAGGABLE) {
+            setBackgroundColor(0x00000000)
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            val card = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                background = cardDrawable(theme.backgroundHex, 18, theme.accentKeyHex)
+                setPadding(dp(6), dp(4), dp(6), dp(4))
+                val cardLp = LayoutParams(dp(330), ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    gravity = Gravity.TOP or Gravity.START
+                    leftMargin = winState.floatingOffsetXPx ?: dp(36)
+                    topMargin = winState.floatingOffsetYPx ?: dp(64)
+                }
+                layoutParams = cardLp
+            }
+            floatingCardContainer = card
+            card.addView(buildSingleQuickRibbon(theme))
+            morphInlineContainer = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            }
+            card.addView(morphInlineContainer)
+            card.addView(buildBodyDeck(geom.copy(keyRowHeightDp = 42, splitCenterGapDp = 0), winState, prefs, morph, theme))
+            card.addView(buildFloatingDragHandle(theme, winState))
+            addView(card)
+            refreshDynamicStateInPlace()
+            return
+        }
+
+        layoutParams = ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        )
         setBackgroundColor(theme.backgroundHex)
-        setPadding(dp(geom.leftPaddingDp), dp(4), dp(geom.rightPaddingDp), dp(8))
 
-        // Row 1: Ergonomic Top Command & Deck Bar + Live Key Preview Pill
-        addView(buildTopCommandBar(geom, theme))
-
-        // Row 2: Privacy Lock Shield OR Offline Suggestions + Explicit Clipboard/Slash Strip
-        suggestionAndPrivacySlot = LinearLayout(context).apply {
-            orientation = HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+        val rootCol = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(4), dp(2), dp(4), dp(4))
             layoutParams = LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
-        addView(suggestionAndPrivacySlot)
 
-        // Row 3: Interactive OSIRIS CLI & Staged Intent Response Drawer
-        cliHudSlot = LinearLayout(context).apply {
-            orientation = VERTICAL
-            layoutParams = LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-        }
-        addView(cliHudSlot)
+        // 1. Single 44dp Gboard-Style Adaptive Quick-Ribbon
+        rootCol.addView(buildSingleQuickRibbon(theme))
 
-        // Row 4: Main Key Deck Body (Consumer Split/Glide Grid OR Engineering Deck)
-        deckBodySlot = LinearLayout(context).apply {
-            orientation = VERTICAL
-            layoutParams = LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        // 2. Smooth +52dp In-Place Morph Panel (Auto Enhance / Auto Advance / Staged CLI Preview)
+        morphInlineContainer = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
-        if (session.activeDeck == DeckId.CONSUMER) {
-            buildConsumerGrid(deckBodySlot, geom, theme)
+        rootCol.addView(morphInlineContainer)
+
+        // External DeX hardware-keyboard mode collapses strictly to the single ribbon + morph slot!
+        if (winState.activeMode == ImeWindowMode.DEX_EXTERNAL_BAR) {
+            addView(rootCol)
+            refreshDynamicStateInPlace()
+            return
+        }
+
+        // 3. Optional Developer / Terminal Quick-Token Sub-Row when OperatingMode.DEVELOPER_TERMINAL is active
+        if (prefs.operatingMode == OperatingMode.DEVELOPER_TERMINAL &&
+            morph == RibbonMorphState.TYPING_DEFAULT &&
+            session.activeDeck == DeckId.CONSUMER
+        ) {
+            rootCol.addView(buildDeveloperSubRow(theme))
+        }
+
+        // 4. Docked Body: Full-Width, Split (80dp gutter), Split+Micro-Spine (16dp buffers), or One-Handed + Side Rail
+        val scaledRowHeightDp = (geom.keyRowHeightDp * winState.heightScale).roundToInt().coerceIn(38, 66)
+        val effectiveGeom = geom.copy(keyRowHeightDp = scaledRowHeightDp)
+
+        if (winState.activeMode == ImeWindowMode.ONE_HANDED_RIGHT ||
+            winState.activeMode == ImeWindowMode.ONE_HANDED_LEFT
+        ) {
+            val oneHandRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            }
+            if (winState.activeMode == ImeWindowMode.ONE_HANDED_RIGHT) {
+                oneHandRow.addView(buildOneHandedSideRail(theme))
+                oneHandRow.addView(View(context), LinearLayout.LayoutParams(0, 1, 1f))
+            }
+            val compactDeckHost = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(dp(336), ViewGroup.LayoutParams.WRAP_CONTENT)
+            }
+            compactDeckHost.addView(
+                buildBodyDeck(effectiveGeom.copy(splitCenterGapDp = 0), winState, prefs, morph, theme)
+            )
+            oneHandRow.addView(compactDeckHost)
+            if (winState.activeMode == ImeWindowMode.ONE_HANDED_LEFT) {
+                oneHandRow.addView(View(context), LinearLayout.LayoutParams(0, 1, 1f))
+                oneHandRow.addView(buildOneHandedSideRail(theme))
+            }
+            rootCol.addView(oneHandRow)
         } else {
-            buildEngineeringGrid(deckBodySlot, geom, theme)
+            rootCol.addView(buildBodyDeck(effectiveGeom, winState, prefs, morph, theme))
         }
-        addView(deckBodySlot)
 
-        // Row 5: Bottom Action Bar (Shift, Deck Switch, Trackpad Spacebar, Repeating Backspace, Enter)
-        addView(buildBottomBar(geom, theme))
-
+        addView(rootCol)
         refreshDynamicStateInPlace()
     }
 
-    private fun buildTopCommandBar(geom: KeyboardGeometrySpec, theme: KeyboardThemeId): View {
-        val scroll = HorizontalScrollView(context).apply {
-            isHorizontalScrollBarEnabled = false
-        }
+    private fun buildSingleQuickRibbon(theme: KeyboardThemeId): View {
         val row = LinearLayout(context).apply {
-            orientation = HORIZONTAL
+            orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44))
+            setPadding(dp(4), dp(2), dp(4), dp(2))
         }
-        val chipH = dp((geom.topToolbarHeightDp - 6).coerceAtLeast(30))
+        val chipH = dp(34)
 
-        // Live Dual-Node Status Pill (tapping toggles @Alpha / @Beta + triggers background probe)
-        topStatusPill = createPillChip("", theme, chipH, bold = true).apply {
-            contentDescription = "Toggle Node Alpha or Node Beta target and probe status"
-            setOnClickListener { view ->
-                hapticTap(view)
-                session.toggleSubstrateTarget()
+        launcherBtn = createPillChip("☷", theme, chipH, bold = true).apply {
+            contentDescription = "Open OSIRIS 2-page tool launcher grid"
+            setOnClickListener { v ->
+                hapticTap(v)
+                val next = if (getMorphState() == RibbonMorphState.LAUNCHER_GRID) {
+                    RibbonMorphState.TYPING_DEFAULT
+                } else {
+                    RibbonMorphState.LAUNCHER_GRID
+                }
+                onMorphStateChange(next)
+            }
+        }
+        row.addView(launcherBtn)
+
+        topStatusPill = createPillChip("@β•α Auto", theme, chipH, bold = true).apply {
+            contentDescription = "Cycle OSIRIS AI substrate route"
+            setOnClickListener { v ->
+                hapticTap(v)
+                onCycleSubstrateRoute()
                 onProbeDualNodesAsync()
                 refreshDynamicStateInPlace()
             }
         }
         row.addView(topStatusPill)
 
-        // Ephemeral tactile key-press preview pill (hidden at rest & on sensitive fields)
         keyPreviewPill = createPillChip("", theme, chipH, bold = true, accentFill = true).apply {
             visibility = View.GONE
         }
         row.addView(keyPreviewPill)
 
-        for (deck in DeckId.entries) {
-            val tab = createPillChip(deck.shortLabel, theme, chipH, bold = true).apply {
-                contentDescription = "${deck.name} deck"
-                setOnClickListener { view ->
-                    hapticTap(view)
-                    if (session.activeDeck != deck) {
-                        session.selectDeck(deck)
-                        onRequestStructureRebuild()
-                    }
-                }
-            }
-            deckTabViews[deck] = tab
-            row.addView(tab)
+        val centerScroll = HorizontalScrollView(context).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
         }
+        centerRibbonStrip = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        }
+        centerScroll.addView(centerRibbonStrip)
+        row.addView(centerScroll)
 
-        localeChip = createPillChip(session.activeLocale.displayLabel, theme, chipH).apply {
-            contentDescription = "Switch keyboard language (${session.activeLocale.localeTag})"
-            setOnClickListener { view ->
-                hapticTap(view)
-                val all = KeyboardLocaleSubtype.entries
-                val next = all[(all.indexOf(session.activeLocale) + 1) % all.size]
-                session.selectLocale(next)
-                onRequestStructureRebuild()
+        val pasteChip = createPillChip("📋", theme, chipH).apply {
+            contentDescription = "Explicit safe clipboard paste"
+            setOnClickListener { v ->
+                hapticTap(v)
+                performExplicitSafePaste(learnToo = getPreferences().explicitClipTrainingEnabled)
+                refreshDynamicStateInPlace()
             }
         }
-        row.addView(localeChip)
+        row.addView(pasteChip)
 
-        postureChip = createPillChip("⇄", theme, chipH).apply {
-            contentDescription = "Cycle one-handed posture"
-            setOnClickListener { view ->
-                hapticTap(view)
-                onCycleOneHanded()
+        undoChip = createPillChip("↶", theme, chipH, bold = true).apply {
+            contentDescription = "Undo last AI insert or swipe delete"
+            visibility = View.GONE
+            setOnClickListener { v ->
+                hapticTap(v)
+                onUndoTap()
+                refreshDynamicStateInPlace()
             }
         }
-        row.addView(postureChip)
-
-        // Theme quick-cycle chip (Obsidian / Pure OLED / Daylight / High-Contrast Amber)
-        val themeChip = createPillChip("◐", theme, chipH).apply {
-            contentDescription = "Cycle keyboard visual theme"
-            setOnClickListener { view ->
-                hapticTap(view)
-                val themes = KeyboardThemeId.entries
-                val next = themes[(themes.indexOf(session.activeTheme) + 1) % themes.size]
-                session.selectTheme(next)
-                onRequestStructureRebuild()
-            }
-        }
-        row.addView(themeChip)
+        row.addView(undoChip)
 
         micChip = createPillChip("🎤", theme, chipH).apply {
-            contentDescription = "Explicit voice dictation (editable buffer, never auto-submits)"
-            setOnClickListener { view ->
-                hapticTap(view)
+            contentDescription = "Explicit voice dictation"
+            setOnClickListener { v ->
+                hapticTap(v)
                 onToggleVoiceMic()
                 refreshDynamicStateInPlace()
             }
         }
         row.addView(micChip)
 
-        scroll.addView(row)
-        return scroll
+        enhanceChip = createPillChip("✨", theme, chipH, bold = true).apply {
+            contentDescription = "Open inline Auto Enhance bar"
+            setOnClickListener { v ->
+                hapticTap(v)
+                if (getMorphState() == RibbonMorphState.AUTO_ENHANCE_INLINE) {
+                    onMorphStateChange(RibbonMorphState.TYPING_DEFAULT)
+                } else {
+                    onOpenAutoEnhance()
+                }
+            }
+        }
+        row.addView(enhanceChip)
+
+        advanceChip = createPillChip("⚡", theme, chipH, bold = true).apply {
+            contentDescription = "Open bounded Auto Advance (k<=3)"
+            setOnClickListener { v ->
+                hapticTap(v)
+                if (getMorphState() == RibbonMorphState.AUTO_ADVANCE_INLINE) {
+                    onMorphStateChange(RibbonMorphState.TYPING_DEFAULT)
+                } else {
+                    onOpenAutoAdvance()
+                }
+            }
+        }
+        row.addView(advanceChip)
+
+        return row
     }
 
-    private fun renderSuggestionAndPrivacySlot(theme: KeyboardThemeId) {
-        suggestionAndPrivacySlot.removeAllViews()
-        if (session.currentPrivacyAssessment.isRedactedSensitiveField) {
+    private fun renderCenterRibbonStrip(theme: KeyboardThemeId, privacyBypass: Boolean) {
+        centerRibbonStrip.removeAllViews()
+        if (privacyBypass) {
             val shield = TextView(context).apply {
-                text = "🛡 PRIVACY LOCK (${session.currentPrivacyAssessment.bypassReason}) • predictions, clipboard & CLI capture off"
-                setTextColor(theme.accentKeyHex)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                setPadding(dp(8), dp(3), dp(8), dp(3))
+                text = "Zero-telemetry sensitive field bypass"
+                setTextColor(theme.secondaryTextHex)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setPadding(dp(8), 0, dp(8), 0)
             }
-            suggestionAndPrivacySlot.addView(shield)
+            centerRibbonStrip.addView(shield)
             return
         }
 
-        val suggestions = session.currentPredictions(3)
-        for (word in suggestions) {
-            val chip = TextView(context).apply {
-                text = word
-                gravity = Gravity.CENTER
-                setTextColor(theme.primaryTextHex)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-                background = cardDrawable(theme.keySurfaceHex, 10, subtleBorder(theme))
-                val lp = LayoutParams(0, dp(34), 1f)
-                lp.setMargins(dp(2), dp(2), dp(2), dp(2))
-                layoutParams = lp
-                setOnClickListener { view ->
-                    hapticTap(view)
+        // 1. OS-mediated InlineSuggestions (Android 17 Screenshot / Autofill chips, zero clipboard polling!)
+        for (inlineView in getInlineSuggestionViews()) {
+            (inlineView.parent as? ViewGroup)?.removeView(inlineView)
+            val host = FrameLayout(context).apply {
+                setPadding(dp(2), dp(2), dp(2), dp(2))
+                addView(inlineView)
+            }
+            centerRibbonStrip.addView(host)
+        }
+
+        // 2. Offline Trie + Quantum/Systems Lexicon Predictions
+        for (word in session.currentPredictions(3)) {
+            val chip = createPillChip(word, theme, dp(32)).apply {
+                setOnClickListener { v ->
+                    hapticTap(v)
                     session.acceptPrediction(word)
                     refreshDynamicStateInPlace()
                 }
             }
-            suggestionAndPrivacySlot.addView(chip)
+            centerRibbonStrip.addView(chip)
         }
-
-        // Quick ergonomic CLI & Explicit Paste pills right in the strip when space permits
-        val quickSlash = createPillChip("✨ /enhance", theme, dp(32)).apply {
-            contentDescription = "Stage /enhance OSIRIS AI rewrite"
-            setOnClickListener { view ->
-                hapticTap(view)
-                session.stageCliSlashIntent("/enhance", requiresSelectionOrDraft = true)
-                refreshDynamicStateInPlace()
-            }
-        }
-        suggestionAndPrivacySlot.addView(quickSlash)
-
-        val quickStatus = createPillChip("📡 /status", theme, dp(32)).apply {
-            contentDescription = "Stage /status dual-node check"
-            setOnClickListener { view ->
-                hapticTap(view)
-                session.stageCliSlashIntent("/status", requiresSelectionOrDraft = false)
-                refreshDynamicStateInPlace()
-            }
-        }
-        suggestionAndPrivacySlot.addView(quickStatus)
-
-        val pasteChip = createPillChip("📋 Paste", theme, dp(32)).apply {
-            contentDescription = "Explicitly paste from clipboard without auto-submitting"
-            setOnClickListener { view ->
-                hapticTap(view)
-                performExplicitSafePaste()
-                refreshDynamicStateInPlace()
-            }
-        }
-        suggestionAndPrivacySlot.addView(pasteChip)
     }
 
-    private fun renderCliHudDrawer(theme: KeyboardThemeId) {
-        cliHudSlot.removeAllViews()
-        val previewState = session.developerDeck.getActivePreview() ?: return
+    private fun renderMorphInlineBar(theme: KeyboardThemeId) {
+        morphInlineContainer.removeAllViews()
+        val morph = getMorphState()
+        val preview = getMorphPreview()
 
-        val card = LinearLayout(context).apply {
-            orientation = VERTICAL
-            background = cardDrawable(theme.keySurfaceHex, 9, theme.accentKeyHex)
-            setPadding(dp(8), dp(6), dp(8), dp(6))
-            val lp = LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-            lp.setMargins(dp(2), dp(2), dp(2), dp(4))
+        when (morph) {
+            RibbonMorphState.AUTO_ENHANCE_INLINE -> {
+                morphInlineContainer.addView(buildAutoEnhanceInlineView(theme, preview))
+                return
+            }
+            RibbonMorphState.AUTO_ADVANCE_INLINE -> {
+                morphInlineContainer.addView(buildAutoAdvanceInlineView(theme, preview))
+                return
+            }
+            else -> Unit
+        }
+
+        // Slim fallback card if an engineering slash command was staged via DeckKeySpec.StageCliSlashCommand
+        val cliPreview = session.developerDeck.getActivePreview() ?: return
+        val row = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = cardDrawable(theme.keySurfaceHex, 10, theme.accentKeyHex)
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48))
+            lp.setMargins(dp(4), dp(2), dp(4), dp(2))
             layoutParams = lp
         }
-
-        val headerRow = LinearLayout(context).apply {
-            orientation = HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+        val summary = cliPreview.lastOutputText ?: cliPreview.errorSummary ?: cliPreview.previewIntent.promptBody
+        val tv = TextView(context).apply {
+            text = "${cliPreview.lifecyclePhase.name}: $summary"
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setTextColor(theme.primaryTextHex)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
-
-        val phaseBadge = when (previewState.lifecyclePhase) {
-            DispatchLifecyclePhase.PREVIEW_STAGED -> "STAGED (Tap Confirm)"
-            DispatchLifecyclePhase.CONFIRMED_AWAITING_DISPATCH,
-            DispatchLifecyclePhase.DISPATCHING -> "DISPATCHING…"
-            DispatchLifecyclePhase.ACKED_BY_RUNTIME,
-            DispatchLifecyclePhase.RUNNING,
-            DispatchLifecyclePhase.EVALUATING -> "ACKED • RUNNING…"
-            DispatchLifecyclePhase.COMPLETED_VERIFIED -> "VERIFIED ✓ (${previewState.modelUsed ?: "ok"})"
-            DispatchLifecyclePhase.QUEUED_OFFLINE -> "QUEUED OFFLINE (AES-GCM)"
-            DispatchLifecyclePhase.FAILED_ATTESTED,
-            DispatchLifecyclePhase.BLOCKED_POLICY -> "BLOCKED / FAILED"
-            DispatchLifecyclePhase.CANCELLED -> "CANCELLED"
+        row.addView(tv)
+        if (cliPreview.lifecyclePhase == DispatchLifecyclePhase.PREVIEW_STAGED) {
+            row.addView(createPillChip("Confirm", theme, dp(28), bold = true, accentFill = true).apply {
+                setOnClickListener { v -> hapticTap(v); onConfirmDispatchAsync() }
+            })
         }
-        val targetShort = if (previewState.previewIntent.adapterTarget == ExecutionAdapterType.LOCAL_TERMUX) "@α·Fold8" else "@β·5070Ti"
-        val receiptTag = previewState.receiptJcsSha256?.take(10)?.let { " • jcs:$it" } ?: ""
-        val statusTv = TextView(context).apply {
-            text = "OSIRIS $targetShort • $phaseBadge$receiptTag"
-            setTextColor(theme.accentKeyHex)
-            setTypeface(typeface, Typeface.BOLD)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            layoutParams = LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        headerRow.addView(statusTv)
-
-        // Inline interactive buttons directly on the HUD card!
-        if (previewState.lifecyclePhase == DispatchLifecyclePhase.PREVIEW_STAGED) {
-            val confirmBtn = createPillChip("✓ Confirm", theme, dp(28), bold = true, accentFill = true).apply {
-                setOnClickListener { view ->
-                    hapticTap(view)
-                    onConfirmDispatchAsync()
-                }
-            }
-            headerRow.addView(confirmBtn)
-        } else if (previewState.lifecyclePhase in setOf(
-                DispatchLifecyclePhase.CONFIRMED_AWAITING_DISPATCH,
-                DispatchLifecyclePhase.DISPATCHING,
-                DispatchLifecyclePhase.ACKED_BY_RUNTIME,
-                DispatchLifecyclePhase.RUNNING
-            )
-        ) {
-            val stopBtn = createPillChip("⏹ Stop", theme, dp(28), bold = true).apply {
-                setOnClickListener { view ->
-                    hapticTap(view)
-                    onCancelDispatchAsync()
-                }
-            }
-            headerRow.addView(stopBtn)
-        }
-
-        if (!previewState.lastOutputText.isNullOrBlank()) {
-            val insertBtn = createPillChip("⤵ Insert", theme, dp(28), bold = true, accentFill = true).apply {
-                setOnClickListener { view ->
-                    hapticTap(view)
-                    session.insertExplicitlySelectedResult(previewState.lastOutputText, explicitUserTap = true)
+        if (!cliPreview.lastOutputText.isNullOrBlank()) {
+            row.addView(createPillChip("Insert ↵", theme, dp(28), bold = true, accentFill = true).apply {
+                setOnClickListener { v ->
+                    hapticTap(v)
+                    onCommitReviewedResult(cliPreview.lastOutputText)
                     session.developerDeck.dismissPreview()
                     refreshDynamicStateInPlace()
                 }
-            }
-            headerRow.addView(insertBtn)
+            })
         }
-
-        val closeBtn = createPillChip("✕", theme, dp(28)).apply {
-            contentDescription = "Dismiss OSIRIS intent card"
-            setOnClickListener { view ->
-                hapticTap(view)
+        row.addView(createPillChip("✕", theme, dp(28)).apply {
+            setOnClickListener { v ->
+                hapticTap(v)
+                onCancelDispatchAsync()
                 session.developerDeck.dismissPreview()
                 refreshDynamicStateInPlace()
             }
-        }
-        headerRow.addView(closeBtn)
-        card.addView(headerRow)
-
-        val bodyText = previewState.lastOutputText
-            ?: previewState.errorSummary
-            ?: previewState.previewIntent.promptBody
-        val bodyScroll = ScrollView(context).apply {
-            layoutParams = LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(52))
-        }
-        val bodyTv = TextView(context).apply {
-            text = bodyText
-            setTextColor(theme.primaryTextHex)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            typeface = Typeface.MONOSPACE
-            setPadding(dp(2), dp(4), dp(2), dp(2))
-        }
-        bodyScroll.addView(bodyTv)
-        card.addView(bodyScroll)
-
-        cliHudSlot.addView(card)
+        })
+        morphInlineContainer.addView(row)
     }
 
-    private fun buildConsumerGrid(parent: LinearLayout, geom: KeyboardGeometrySpec, theme: KeyboardThemeId) {
+    private fun buildAutoEnhanceInlineView(theme: KeyboardThemeId, preview: MorphPreviewState): View {
+        val box = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            background = cardDrawable(theme.keySurfaceHex, 10, theme.accentKeyHex)
+            setPadding(dp(8), dp(4), dp(8), dp(5))
+            val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            lp.setMargins(dp(4), dp(2), dp(4), dp(3))
+            layoutParams = lp
+        }
+
+        val topRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        topRow.addView(createPillChip("←", theme, dp(28)).apply {
+            setOnClickListener { v -> hapticTap(v); onMorphStateChange(RibbonMorphState.TYPING_DEFAULT) }
+        })
+
+        val scopeLabel = when (preview.activeScope) {
+            ContextScope.PROMPT_TO_DRAFT -> "Prompt"
+            ContextScope.SELECTED_SPAN -> "Selection"
+            ContextScope.FULL_FIELD -> "Full Draft"
+        }
+        topRow.addView(createPillChip(
+            if (preview.canToggleScope) "$scopeLabel ⇄" else scopeLabel,
+            theme,
+            dp(28),
+            bold = true,
+            accentFill = true
+        ).apply {
+            isEnabled = preview.canToggleScope
+            setOnClickListener { v -> hapticTap(v); onToggleEnhanceScope() }
+        })
+
+        val presetScroll = HorizontalScrollView(context).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val presetRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+        for (preset in EnhancePreset.entries) {
+            val active = preview.activePreset == preset
+            presetRow.addView(createPillChip(preset.label, theme, dp(28), bold = active, accentFill = active).apply {
+                setOnClickListener { v ->
+                    hapticTap(v)
+                    onSelectPreset(preset)
+                    onRunEnhanceRequest(preview.draftInstruction, preview.activeScope, preset)
+                }
+            })
+        }
+        presetScroll.addView(presetRow)
+        topRow.addView(presetScroll)
+
+        if (preview.previewText.isNotBlank() && !preview.isStreaming) {
+            topRow.addView(createPillChip("Insert ↵", theme, dp(28), bold = true, accentFill = true).apply {
+                setOnClickListener { v -> hapticTap(v); onCommitReviewedResult(preview.previewText) }
+            })
+        }
+        box.addView(topRow)
+
+        if (preview.activeScope == ContextScope.PROMPT_TO_DRAFT && preview.previewText.isBlank() && !preview.isStreaming) {
+            val promptRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(2), dp(3), dp(2), 0)
+            }
+            val edit = EditText(context).apply {
+                hint = "What do you want to write?"
+                setText(preview.draftInstruction)
+                setSelection(text.length)
+                isSingleLine = true
+                background = null
+                setTextColor(theme.primaryTextHex)
+                setHintTextColor(theme.secondaryTextHex)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                addTextChangedListener(object : TextWatcher {
+                    override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                    override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+                    override fun afterTextChanged(s: Editable?) {
+                        onDraftInstructionChanged(s?.toString().orEmpty())
+                    }
+                })
+            }
+            promptRow.addView(edit)
+            promptRow.addView(createPillChip("Draft →", theme, dp(26), bold = true, accentFill = true).apply {
+                setOnClickListener { v ->
+                    hapticTap(v)
+                    onRunEnhanceRequest(edit.text?.toString().orEmpty(), preview.activeScope, preview.activePreset)
+                }
+            })
+            box.addView(promptRow)
+        } else {
+            val statusLine = when {
+                preview.isStreaming -> "Synthesizing grounded draft (${preview.routedSubstrateBadge.ifEmpty { "loopback" }})…"
+                preview.previewText.isNotBlank() -> preview.previewText
+                preview.statusHint.isNotBlank() -> preview.statusHint
+                else -> "Tap a preset above to preview reviewed text (never auto-submits)"
+            }
+            val prefix = if (preview.sys024Clean) "✓ " else "⚠ SYS-024 scrubbed: "
+            box.addView(TextView(context).apply {
+                text = "$prefix$statusLine"
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setTextColor(if (preview.sys024Clean) theme.primaryTextHex else 0xFFF5B041.toInt())
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setPadding(dp(4), dp(3), dp(4), 0)
+            })
+        }
+        return box
+    }
+
+    private fun buildAutoAdvanceInlineView(theme: KeyboardThemeId, preview: MorphPreviewState): View {
+        val row = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = cardDrawable(theme.keySurfaceHex, 10, theme.accentKeyHex)
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(50))
+            lp.setMargins(dp(4), dp(2), dp(4), dp(3))
+            layoutParams = lp
+        }
+        row.addView(createPillChip("←", theme, dp(28)).apply {
+            setOnClickListener { v -> hapticTap(v); onMorphStateChange(RibbonMorphState.TYPING_DEFAULT) }
+        })
+
+        val stepScroll = HorizontalScrollView(context).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val stepStrip = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        if (preview.advanceSteps.isEmpty() && preview.isStreaming) {
+            stepStrip.addView(createPillChip("1/3 CapabilityGapAnalyzer…", theme, dp(26)))
+        }
+        for (step in preview.advanceSteps.take(3)) {
+            val ok = step.disposition == GapDisposition.READY
+            val label = if (ok) "${step.index}/3 ${step.label} ✓" else "${step.index}/3 ${step.disposition.name}"
+            stepStrip.addView(createPillChip(label, theme, dp(26), bold = ok, accentFill = false).apply {
+                setTextColor(if (ok) theme.accentKeyHex else 0xFFF5B041.toInt())
+            })
+        }
+        if (preview.actionFingerprintShort.isNotEmpty()) {
+            stepStrip.addView(TextView(context).apply {
+                text = " fp:${preview.actionFingerprintShort} • ${preview.remainingSeconds}s "
+                setTextColor(theme.secondaryTextHex)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            })
+        }
+        stepScroll.addView(stepStrip)
+        row.addView(stepScroll)
+
+        val halted = preview.advanceSteps.any { it.disposition != GapDisposition.READY }
+        if (!halted && preview.previewText.isNotBlank() && !preview.isStreaming) {
+            row.addView(createPillChip("Stage ↵", theme, dp(28), bold = true, accentFill = true).apply {
+                setOnClickListener { v -> hapticTap(v); onCommitReviewedResult(preview.previewText) }
+            })
+        }
+        return row
+    }
+
+    private fun buildDeveloperSubRow(theme: KeyboardThemeId): View {
+        val scroll = HorizontalScrollView(context).apply { isHorizontalScrollBarEnabled = false }
+        val row = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(2), dp(1), dp(2), dp(2))
+        }
+        val tokens = listOf(
+            "ESC" to { session.handleDeckKey(DeckKeySpec.HardwareKeyChord("ESC", KeyEvent.KEYCODE_ESCAPE)); Unit },
+            "TAB" to { session.handleDeckKey(DeckKeySpec.HardwareKeyChord("TAB", KeyEvent.KEYCODE_TAB)); Unit },
+            "CTRL" to { session.toggleStickyModifier(ModifierKind.CTRL) },
+            "|" to { session.commitLiteralToken("|", 1) },
+            "&&" to { session.commitLiteralToken(" && ", 1) },
+            "->" to { session.commitLiteralToken("->", 1) },
+            "::}{::" to { session.commitLiteralToken("::}{::", 1) },
+            "~/" to { session.commitLiteralToken("~/", 1) }
+        )
+        for ((label, action) in tokens) {
+            val chip = createPillChip(label, theme, dp(28), bold = label == "CTRL").apply {
+                typeface = Typeface.MONOSPACE
+                setOnClickListener { v ->
+                    hapticTap(v)
+                    action()
+                    refreshDynamicStateInPlace()
+                }
+            }
+            if (label == "CTRL") stickyModifierViews[ModifierKind.CTRL] = chip
+            row.addView(chip)
+        }
+        scroll.addView(row)
+        return scroll
+    }
+
+    private fun buildBodyDeck(
+        geom: KeyboardGeometrySpec,
+        winState: ImeWindowUiState,
+        prefs: KeyboardPreferencesSnapshot,
+        morph: RibbonMorphState,
+        theme: KeyboardThemeId
+    ): View {
+        return when (morph) {
+            RibbonMorphState.LAUNCHER_GRID -> buildPaginatedLauncherGrid(winState, theme)
+            RibbonMorphState.TEXT_EDITING_DECK -> buildTextEditingCursorDeck(geom, theme)
+            else -> {
+                val container = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                }
+                val isSplit = (winState.activeMode == ImeWindowMode.DOCKED_SPLIT ||
+                    winState.activeMode == ImeWindowMode.DOCKED_SPLIT_SPINE) &&
+                    winState.activeMode != ImeWindowMode.FLOATING_DRAGGABLE &&
+                    winState.activeMode != ImeWindowMode.ONE_HANDED_LEFT &&
+                    winState.activeMode != ImeWindowMode.ONE_HANDED_RIGHT
+                val showMicroSpine = winState.activeMode == ImeWindowMode.DOCKED_SPLIT_SPINE
+
+                if (session.activeDeck == DeckId.CONSUMER) {
+                    buildConsumerGrid(container, geom, theme, isSplit, showMicroSpine, winState.splitGutterDp, prefs.showNumberRow)
+                } else {
+                    buildEngineeringGrid(container, geom, theme)
+                }
+                container.addView(buildBottomBar(geom, theme, isSplit, showMicroSpine, winState.splitGutterDp, prefs))
+                container
+            }
+        }
+    }
+
+    private fun buildPaginatedLauncherGrid(winState: ImeWindowUiState, theme: KeyboardThemeId): View {
+        val grid = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(216))
+        }
+
+        fun tileRow(items: List<Pair<String, () -> Unit>>): LinearLayout {
+            val r = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            }
+            for ((label, action) in items) {
+                val btn = TextView(context).apply {
+                    text = label
+                    gravity = Gravity.CENTER
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    setTextColor(theme.primaryTextHex)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                    setTypeface(typeface, Typeface.BOLD)
+                    background = cardDrawable(theme.keySurfaceHex, 16, subtleBorder(theme))
+                    val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+                    lp.setMargins(dp(4), dp(4), dp(4), dp(4))
+                    layoutParams = lp
+                    setOnClickListener { v ->
+                        hapticTap(v)
+                        action()
+                    }
+                }
+                r.addView(btn)
+            }
+            return r
+        }
+
+        if (launcherPage == 0) {
+            grid.addView(
+                tileRow(
+                    listOf(
+                        "⟨I⟩ Text Edit" to { onMorphStateChange(RibbonMorphState.TEXT_EDITING_DECK) },
+                        "◨ One-Handed" to {
+                            onSelectWindowMode(ImeWindowMode.ONE_HANDED_RIGHT)
+                            onMorphStateChange(RibbonMorphState.TYPING_DEFAULT)
+                        },
+                        "❐ Floating" to {
+                            onSelectWindowMode(ImeWindowMode.FLOATING_DRAGGABLE)
+                            onMorphStateChange(RibbonMorphState.TYPING_DEFAULT)
+                        }
+                    )
+                )
+            )
+            val spineLabel = if (winState.activeMode == ImeWindowMode.DOCKED_SPLIT_SPINE) "⊞ Clean Split" else "⊞ Split+Spine"
+            grid.addView(
+                tileRow(
+                    listOf(
+                        spineLabel to {
+                            onToggleSplitSpine()
+                            onMorphStateChange(RibbonMorphState.TYPING_DEFAULT)
+                        },
+                        "▭ Full Standard" to {
+                            onSelectWindowMode(ImeWindowMode.DOCKED_STANDARD)
+                            onMorphStateChange(RibbonMorphState.TYPING_DEFAULT)
+                        },
+                        "⚙ Settings" to {
+                            onMorphStateChange(RibbonMorphState.TYPING_DEFAULT)
+                            onOpenSettingsActivity()
+                        }
+                    )
+                )
+            )
+        } else {
+            grid.addView(
+                tileRow(
+                    listOf(
+                        "${'$'}_ Terminal" to {
+                            session.selectDeck(DeckId.TERMINAL)
+                            onMorphStateChange(RibbonMorphState.TYPING_DEFAULT)
+                        },
+                        "⚛ OpenQASM 3" to {
+                            session.selectDeck(DeckId.QUANTUM)
+                            onMorphStateChange(RibbonMorphState.TYPING_DEFAULT)
+                        },
+                        "🧬 dna::}{::lang" to {
+                            session.selectDeck(DeckId.DNALANG)
+                            onMorphStateChange(RibbonMorphState.TYPING_DEFAULT)
+                        }
+                    )
+                )
+            )
+            grid.addView(
+                tileRow(
+                    listOf(
+                        "{ } Code / Ops" to {
+                            val next = when (session.activeDeck) {
+                                DeckId.PROGRAMMING -> DeckId.AGENT
+                                DeckId.AGENT -> DeckId.DEVOPS
+                                else -> DeckId.PROGRAMMING
+                            }
+                            session.selectDeck(next)
+                            onMorphStateChange(RibbonMorphState.TYPING_DEFAULT)
+                        },
+                        "🧠 Learn Clip" to {
+                            triggerExplicitClipboardTraining()
+                            onMorphStateChange(RibbonMorphState.TYPING_DEFAULT)
+                        },
+                        "🌐 ${session.activeLocale.displayLabel} / ◐" to {
+                            val locales = KeyboardLocaleSubtype.entries
+                            session.selectLocale(locales[(locales.indexOf(session.activeLocale) + 1) % locales.size])
+                            onRequestStructureRebuild()
+                        }
+                    )
+                )
+            )
+        }
+
+        val footer = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(34))
+        }
+        val p1Dot = createPillChip("• 1 Ergonomics", theme, dp(28), bold = launcherPage == 0, accentFill = launcherPage == 0).apply {
+            setOnClickListener { v ->
+                hapticTap(v)
+                launcherPage = 0
+                onRequestStructureRebuild()
+            }
+        }
+        val p2Dot = createPillChip("• 2 OSIRIS Decks", theme, dp(28), bold = launcherPage == 1, accentFill = launcherPage == 1).apply {
+            setOnClickListener { v ->
+                hapticTap(v)
+                launcherPage = 1
+                onRequestStructureRebuild()
+            }
+        }
+        val abcBtn = createPillChip("ABC Keys", theme, dp(28)).apply {
+            setOnClickListener { v ->
+                hapticTap(v)
+                session.selectDeck(DeckId.CONSUMER)
+                onMorphStateChange(RibbonMorphState.TYPING_DEFAULT)
+            }
+        }
+        footer.addView(p1Dot)
+        footer.addView(p2Dot)
+        footer.addView(abcBtn)
+        grid.addView(footer)
+        return grid
+    }
+
+    private fun buildTextEditingCursorDeck(geom: KeyboardGeometrySpec, theme: KeyboardThemeId): View {
+        val root = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(geom.keyRowHeightDp * 4))
+        }
+
+        fun keyBtn(label: String, active: Boolean = false, onClick: () -> Unit): TextView =
+            TextView(context).apply {
+                text = label
+                gravity = Gravity.CENTER
+                setTextColor(if (active) theme.backgroundHex else theme.primaryTextHex)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                setTypeface(typeface, Typeface.BOLD)
+                background = cardDrawable(if (active) theme.accentKeyHex else theme.keySurfaceHex, 10, subtleBorder(theme))
+                val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+                lp.setMargins(dp(3), dp(3), dp(3), dp(3))
+                layoutParams = lp
+                setOnClickListener { v -> hapticTap(v); onClick() }
+            }
+
+        val leftDpad = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.45f)
+        }
+        val metaProvider = { if (selectLatchedInTextEdit) KeyEvent.META_SHIFT_ON else 0 }
+
+        val r1 = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL; layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f) }
+        r1.addView(keyBtn("⇤ Home") { session.handleDeckKey(DeckKeySpec.HardwareKeyChord("HOME", KeyEvent.KEYCODE_MOVE_HOME, shift = selectLatchedInTextEdit)) })
+        r1.addView(keyBtn("▲") { session.handleDeckKey(DeckKeySpec.HardwareKeyChord("UP", KeyEvent.KEYCODE_DPAD_UP, shift = selectLatchedInTextEdit)) })
+        r1.addView(keyBtn("End ⇥") { session.handleDeckKey(DeckKeySpec.HardwareKeyChord("END", KeyEvent.KEYCODE_MOVE_END, shift = selectLatchedInTextEdit)) })
+        leftDpad.addView(r1)
+
+        val r2 = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL; layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f) }
+        r2.addView(keyBtn("◀") { onScrubSelectionTrackpad(-1, metaProvider() != 0) })
+        r2.addView(keyBtn("Select", active = selectLatchedInTextEdit) {
+            selectLatchedInTextEdit = !selectLatchedInTextEdit
+            onRequestStructureRebuild()
+        })
+        r2.addView(keyBtn("▶") { onScrubSelectionTrackpad(1, metaProvider() != 0) })
+        leftDpad.addView(r2)
+
+        val r3 = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL; layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f) }
+        r3.addView(keyBtn("← Keys") { onMorphStateChange(RibbonMorphState.TYPING_DEFAULT) })
+        r3.addView(keyBtn("▼") { session.handleDeckKey(DeckKeySpec.HardwareKeyChord("DOWN", KeyEvent.KEYCODE_DPAD_DOWN, shift = selectLatchedInTextEdit)) })
+        r3.addView(keyBtn("⌫") { session.deleteSurroundingText(1, 0) })
+        leftDpad.addView(r3)
+
+        val rightClip = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+        }
+        val c1 = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL; layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f) }
+        c1.addView(keyBtn("Select All") { onPerformContextMenuAction(android.R.id.selectAll) })
+        rightClip.addView(c1)
+
+        val c2 = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL; layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f) }
+        c2.addView(keyBtn("Cut") { onPerformContextMenuAction(android.R.id.cut); selectLatchedInTextEdit = false })
+        c2.addView(keyBtn("Copy") { onPerformContextMenuAction(android.R.id.copy); selectLatchedInTextEdit = false })
+        rightClip.addView(c2)
+
+        val c3 = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL; layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f) }
+        c3.addView(keyBtn("Paste") { performExplicitSafePaste(learnToo = getPreferences().explicitClipTrainingEnabled); selectLatchedInTextEdit = false })
+        rightClip.addView(c3)
+
+        root.addView(leftDpad)
+        root.addView(rightClip)
+        return root
+    }
+
+    private fun buildOneHandedSideRail(theme: KeyboardThemeId): View {
+        val rail = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(dp(4), dp(8), dp(4), dp(8))
+            layoutParams = LinearLayout.LayoutParams(dp(52), ViewGroup.LayoutParams.MATCH_PARENT)
+        }
+        listOf(
+            "⤢" to ("Expand to full keyboard" to onExitSpecialWindowMode),
+            "⇄" to ("Flip one-handed side" to onFlipOneHandedSide),
+            "❐" to ("Float keyboard card" to { onSelectWindowMode(ImeWindowMode.FLOATING_DRAGGABLE) })
+        ).forEach { (icon, pair) ->
+            val btn = createPillChip(icon, theme, dp(40), bold = true).apply {
+                contentDescription = pair.first
+                val lp = LinearLayout.LayoutParams(dp(42), dp(42))
+                lp.setMargins(0, dp(6), 0, dp(6))
+                layoutParams = lp
+                setOnClickListener { v -> hapticTap(v); pair.second() }
+            }
+            rail.addView(btn)
+        }
+        return rail
+    }
+
+    private fun buildFloatingDragHandle(theme: KeyboardThemeId, winState: ImeWindowUiState): View {
+        var lastRawX = 0f
+        var lastRawY = 0f
+        val bar = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            background = cardDrawable(theme.keySurfaceHex, 10, subtleBorder(theme))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(26)).apply {
+                topMargin = dp(3)
+            }
+            setOnTouchListener { v, ev ->
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        hapticTap(v)
+                        lastRawX = ev.rawX
+                        lastRawY = ev.rawY
+                        true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = ev.rawX - lastRawX
+                        val dy = ev.rawY - lastRawY
+                        lastRawX = ev.rawX
+                        lastRawY = ev.rawY
+                        onFloatingDragDelta(dx, dy)
+                        true
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        onFloatingDragEnd()
+                        true
+                    }
+                    else -> false
+                }
+            }
+        }
+        val lbl = TextView(context).apply {
+            text = if (winState.isInDockSnapZone) "Release to dock keyboard" else "═══"
+            setTextColor(if (winState.isInDockSnapZone) theme.accentKeyHex else theme.secondaryTextHex)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+        }
+        floatingHandleLabel = lbl
+        bar.addView(lbl)
+        return bar
+    }
+
+    private fun buildConsumerGrid(
+        parent: LinearLayout,
+        geom: KeyboardGeometrySpec,
+        theme: KeyboardThemeId,
+        isSplit: Boolean,
+        showMicroSpine: Boolean,
+        splitGutterDp: Int,
+        showNumberRow: Boolean
+    ) {
         val numberRow = listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0")
         val numberAltSymbols = mapOf(
             "1" to "!", "2" to "@", "3" to "#", "4" to "$", "5" to "%",
             "6" to "^", "7" to "&", "8" to "*", "9" to "(", "0" to ")"
         )
 
-        // Number row (supports split ergonomic center well!)
-        parent.addView(
-            buildKeyRowWithCenterWell(
-                chars = numberRow,
-                geom = geom,
-                theme = theme,
-                rowIndex = 0,
-                isAlphaRow = false,
-                glideGrid = null,
-                altLookup = { ch -> numberAltSymbols[ch] }
+        if (showNumberRow) {
+            parent.addView(
+                buildSplitAwareKeyRow(
+                    chars = numberRow,
+                    geom = geom.copy(keyRowHeightDp = (geom.keyRowHeightDp * 0.88f).roundToInt().coerceAtLeast(36)),
+                    theme = theme,
+                    rowIndex = 0,
+                    isAlphaRow = false,
+                    isSplit = isSplit,
+                    showMicroSpine = showMicroSpine,
+                    splitGutterDp = splitGutterDp,
+                    glideGrid = null,
+                    altLookup = { ch -> numberAltSymbols[ch] }
+                )
             )
-        )
+        }
 
-        // Glide-enabled Alpha Rows
         val glideGrid = GlideAlphaGridLayout(
             context = context,
             accentColorHex = theme.accentKeyHex,
@@ -680,45 +1334,55 @@ class NexusKeyboardSurface(
         )
 
         for ((idx, rowChars) in session.activeLocale.alphaRows.withIndex()) {
-            val rowView = buildKeyRowWithCenterWell(
-                chars = rowChars,
-                geom = geom,
-                theme = theme,
-                rowIndex = idx + 1,
-                isAlphaRow = true,
-                glideGrid = glideGrid,
-                altLookup = { ch -> session.activeLocale.longPressAlternates[ch]?.firstOrNull() }
+            glideGrid.addView(
+                buildSplitAwareKeyRow(
+                    chars = rowChars,
+                    geom = geom,
+                    theme = theme,
+                    rowIndex = idx + 1,
+                    isAlphaRow = true,
+                    isSplit = isSplit,
+                    showMicroSpine = showMicroSpine,
+                    splitGutterDp = splitGutterDp,
+                    glideGrid = glideGrid,
+                    altLookup = { ch -> session.activeLocale.longPressAlternates[ch]?.firstOrNull() }
+                )
             )
-            glideGrid.addView(rowView)
         }
         parent.addView(glideGrid)
     }
 
-    private fun buildKeyRowWithCenterWell(
+    /**
+     * Enforces either an unobstructed `splitGutterDp` (80dp default) thumb canyon OR
+     * a recessed 56dp micro-spine flanked by 16dp touch dead-zones on both sides.
+     */
+    private fun buildSplitAwareKeyRow(
         chars: List<String>,
         geom: KeyboardGeometrySpec,
         theme: KeyboardThemeId,
         rowIndex: Int,
         isAlphaRow: Boolean,
+        isSplit: Boolean,
+        showMicroSpine: Boolean,
+        splitGutterDp: Int,
         glideGrid: GlideAlphaGridLayout?,
         altLookup: (String) -> String?
     ): LinearLayout {
         val rowLayout = LinearLayout(context).apply {
-            orientation = HORIZONTAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            // Subtle home-row ergonomic side inset when compact
-            if (geom.splitCenterGapDp == 0 && chars.size == 9) {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            if (!isSplit && chars.size == 9) {
                 setPadding(dp(12), 0, dp(12), 0)
-            } else if (geom.splitCenterGapDp == 0 && chars.size <= 7) {
-                setPadding(dp(28), 0, dp(28), 0)
+            } else if (!isSplit && chars.size <= 7) {
+                setPadding(dp(24), 0, dp(24), 0)
             }
         }
-        val splitMid = chars.size / 2
+        val splitMid = (chars.size + 1) / 2
         val rowHeightPx = dp(geom.keyRowHeightDp)
 
         for ((idx, ch) in chars.withIndex()) {
-            if (geom.splitCenterGapDp > 0 && idx == splitMid) {
-                rowLayout.addView(buildSplitCenterThumbWell(rowIndex, dp(geom.splitCenterGapDp), rowHeightPx, theme))
+            if (isSplit && idx == splitMid) {
+                rowLayout.addView(buildSplitCenterGapOrMicroSpine(rowIndex, rowHeightPx, showMicroSpine, splitGutterDp, theme))
             }
             val displayChar = if (isAlphaRow && (session.isShiftLatched || session.isCapsLock)) ch.uppercase() else ch
             val altHint = altLookup(ch)
@@ -728,9 +1392,9 @@ class NexusKeyboardSurface(
                 includeFontPadding = false
                 setTextColor(theme.primaryTextHex)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isAlphaRow) 17.5f else 15f)
-                background = cardDrawable(theme.keySurfaceHex, 7, subtleBorder(theme))
+                background = cardDrawable(theme.keySurfaceHex, 8, subtleBorder(theme))
                 contentDescription = AccessibilityKeyDescriber.describeKey(displayChar)
-                val lp = LayoutParams(0, rowHeightPx, 1f)
+                val lp = LinearLayout.LayoutParams(0, rowHeightPx, 1f)
                 lp.setMargins(dp(2), dp(2), dp(2), dp(2))
                 layoutParams = lp
 
@@ -738,13 +1402,13 @@ class NexusKeyboardSurface(
                     when (ev.actionMasked) {
                         MotionEvent.ACTION_DOWN -> {
                             hapticTap(view)
-                            view.background = cardDrawable(theme.accentKeyHex, 7)
+                            view.background = cardDrawable(theme.accentKeyHex, 8)
                             setTextColor(theme.backgroundHex)
                             val shown = if (session.isShiftLatched || session.isCapsLock) ch.uppercase() else ch
                             showEphemeralKeyPreview(if (altHint != null) "$shown · $altHint" else shown)
                         }
                         MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                            view.background = cardDrawable(theme.keySurfaceHex, 7, subtleBorder(theme))
+                            view.background = cardDrawable(theme.keySurfaceHex, 8, subtleBorder(theme))
                             setTextColor(theme.primaryTextHex)
                         }
                     }
@@ -787,105 +1451,87 @@ class NexusKeyboardSurface(
         return rowLayout
     }
 
-    /**
-     * Populates the Galaxy Z Fold 8 unfolded center thumb well (`SPLIT_ERGONOMIC_UNFOLDED`)
-     * with tactile cursor, AI enhance, substrate route, and explicit clipboard controls.
-     */
-    private fun buildSplitCenterThumbWell(
+    private fun buildSplitCenterGapOrMicroSpine(
         rowIndex: Int,
-        wellWidthPx: Int,
         rowHeightPx: Int,
+        showMicroSpine: Boolean,
+        splitGutterDp: Int,
         theme: KeyboardThemeId
     ): View {
-        val well = LinearLayout(context).apply {
-            orientation = HORIZONTAL
-            gravity = Gravity.CENTER
-            layoutParams = LayoutParams(wellWidthPx, rowHeightPx)
-            setPadding(dp(4), 0, dp(4), 0)
+        if (!showMicroSpine) {
+            // True unobstructed 80dp split thumb canyon (clickable = true absorbs stray crease taps cleanly)
+            return View(context).apply {
+                isClickable = true
+                isFocusable = false
+                layoutParams = LinearLayout.LayoutParams(dp(splitGutterDp), rowHeightPx)
+            }
         }
 
-        fun wellBtn(label: String, desc: String, repeatStep: (() -> Unit)? = null, onClick: () -> Unit): TextView {
-            return TextView(context).apply {
-                text = label
-                gravity = Gravity.CENTER
-                includeFontPadding = false
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
-                setTextColor(theme.accentKeyHex)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                background = cardDrawable(theme.keySurfaceHex, 7, subtleBorder(theme))
-                contentDescription = desc
-                val lp = LayoutParams(0, rowHeightPx - dp(6), 1f)
-                lp.setMargins(dp(2), dp(2), dp(2), dp(2))
-                layoutParams = lp
-                if (repeatStep != null) {
-                    attachAutoRepeatTouch(this, theme, onRepeatTick = repeatStep)
-                } else {
-                    setOnClickListener { v ->
-                        hapticTap(v)
-                        onClick()
-                    }
-                }
+        // 16dp thumb dead-zones flanking recessed 56dp micro-spine
+        val container = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(dp(88), rowHeightPx)
+        }
+        container.addView(View(context).apply {
+            isClickable = true
+            layoutParams = LinearLayout.LayoutParams(dp(16), rowHeightPx)
+        })
+
+        val spineCell = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(dp(56), rowHeightPx - dp(6))
+        }
+
+        fun spinePill(label: String, onClick: () -> Unit): TextView = TextView(context).apply {
+            text = label
+            gravity = Gravity.CENTER
+            typeface = Typeface.MONOSPACE
+            setTextColor(theme.secondaryTextHex)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            background = cardDrawable(theme.backgroundHex, 10, subtleBorder(theme))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
+                setMargins(dp(1), 0, dp(1), 0)
             }
+            setOnClickListener { v -> hapticTap(v); onClick(); refreshDynamicStateInPlace() }
         }
 
         when (rowIndex) {
-            0 -> {
-                well.addView(wellBtn("CLI", "Open OSIRIS Agent and CLI deck") {
-                    session.selectDeck(DeckId.AGENT)
-                    onRequestStructureRebuild()
-                })
-                well.addView(wellBtn("TERM", "Open Terminal deck") {
-                    session.selectDeck(DeckId.TERMINAL)
-                    onRequestStructureRebuild()
-                })
-            }
+            0 -> spineCell.addView(spinePill("Tab") {
+                session.handleDeckKey(DeckKeySpec.HardwareKeyChord("TAB", KeyEvent.KEYCODE_TAB))
+            })
             1 -> {
-                well.addView(
-                    wellBtn("←", "Move cursor left", repeatStep = {
-                        session.moveCursor(-1)
-                    }) {}
-                )
-                well.addView(
-                    wellBtn("→", "Move cursor right", repeatStep = {
-                        session.moveCursor(1)
-                    }) {}
-                )
+                val ctrlBtn = spinePill("Ctrl") { session.toggleStickyModifier(ModifierKind.CTRL) }
+                stickyModifierViews[ModifierKind.CTRL] = ctrlBtn
+                spineCell.addView(ctrlBtn)
             }
             2 -> {
-                well.addView(wellBtn("✨AI", "Stage /enhance AI prompt refinement") {
-                    session.stageCliSlashIntent("/enhance", requiresSelectionOrDraft = true)
-                    refreshDynamicStateInPlace()
-                })
-                well.addView(wellBtn("📡", "Probe Node Alpha and Node Beta") {
-                    onProbeDualNodesAsync()
-                })
+                spineCell.addView(spinePill("✨") { onOpenAutoEnhance() })
+                spineCell.addView(spinePill("⚡") { onOpenAutoAdvance() })
             }
-            else -> {
-                well.addView(wellBtn("📋", "Explicit safe clipboard paste") {
-                    performExplicitSafePaste()
-                    refreshDynamicStateInPlace()
-                })
-                well.addView(
-                    wellBtn("⌦", "Forward delete", repeatStep = {
-                        session.deleteSurroundingText(0, 1)
-                        refreshDynamicStateInPlace()
-                    }) {}
-                )
+            3 -> {
+                spineCell.addView(spinePill("◀") { onScrubSelectionTrackpad(-1, session.isShiftLatched || session.isCapsLock) })
+                spineCell.addView(spinePill("▶") { onScrubSelectionTrackpad(1, session.isShiftLatched || session.isCapsLock) })
             }
+            else -> spineCell.addView(spinePill("::}{") { session.commitLiteralToken("::}{::", 1) })
         }
-        return well
+
+        container.addView(spineCell)
+        container.addView(View(context).apply {
+            isClickable = true
+            layoutParams = LinearLayout.LayoutParams(dp(16), rowHeightPx)
+        })
+        return container
     }
 
     private fun buildEngineeringGrid(parent: LinearLayout, geom: KeyboardGeometrySpec, theme: KeyboardThemeId) {
         val rows = EngineeringDeckCatalog.rowsForDeck(session.activeDeck)
         val rowHeightPx = dp(geom.keyRowHeightDp)
         for (rowSpecs in rows) {
-            val scroll = HorizontalScrollView(context).apply {
-                isHorizontalScrollBarEnabled = false
-            }
+            val scroll = HorizontalScrollView(context).apply { isHorizontalScrollBarEnabled = false }
             val rowLayout = LinearLayout(context).apply {
-                orientation = HORIZONTAL
+                orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
             }
             for (spec in rowSpecs) {
@@ -902,25 +1548,21 @@ class NexusKeyboardSurface(
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
                     background = cardDrawable(
                         theme.keySurfaceHex,
-                        7,
+                        8,
                         if (isAccentAction) theme.accentKeyHex else subtleBorder(theme)
                     )
                     contentDescription = AccessibilityKeyDescriber.describeKey(spec.spokenDescription)
                     setPadding(dp(12), 0, dp(12), 0)
-                    val lp = LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, rowHeightPx)
+                    val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, rowHeightPx)
                     lp.setMargins(dp(3), dp(3), dp(3), dp(3))
                     layoutParams = lp
                     setOnClickListener { v ->
                         hapticTap(v)
                         when {
                             spec is DeckKeySpec.GovernedControlAction &&
-                                spec.actionId == AgentDeckAction.CONFIRM_STAGED_INTENT -> {
-                                onConfirmDispatchAsync()
-                            }
+                                spec.actionId == AgentDeckAction.CONFIRM_STAGED_INTENT -> onConfirmDispatchAsync()
                             spec is DeckKeySpec.GovernedControlAction &&
-                                spec.actionId == AgentDeckAction.PROBE_SANDBOX_AND_MODELS -> {
-                                onProbeDualNodesAsync()
-                            }
+                                spec.actionId == AgentDeckAction.PROBE_SANDBOX_AND_MODELS -> onProbeDualNodesAsync()
                             spec is DeckKeySpec.GovernedControlAction &&
                                 spec.actionId == AgentDeckAction.EMERGENCY_REVOKE_ALL_GRANTS -> {
                                 onCancelDispatchAsync()
@@ -945,18 +1587,25 @@ class NexusKeyboardSurface(
         }
     }
 
-    private fun buildBottomBar(geom: KeyboardGeometrySpec, theme: KeyboardThemeId): View {
+    private fun buildBottomBar(
+        geom: KeyboardGeometrySpec,
+        theme: KeyboardThemeId,
+        isSplit: Boolean,
+        showMicroSpine: Boolean,
+        splitGutterDp: Int,
+        prefs: KeyboardPreferencesSnapshot
+    ): View {
         val bottom = LinearLayout(context).apply {
-            orientation = HORIZONTAL
+            orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
         val rowHeightPx = dp(geom.keyRowHeightDp)
 
-        shiftKeyView = TextView(context).apply {
+        val shiftView = TextView(context).apply {
             gravity = Gravity.CENTER
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
             contentDescription = AccessibilityKeyDescriber.describeKey("Shift", session.isShiftLatched)
-            val lp = LayoutParams(0, rowHeightPx, 1.25f)
+            val lp = LinearLayout.LayoutParams(0, rowHeightPx, 1.2f)
             lp.setMargins(dp(2), dp(3), dp(2), dp(3))
             layoutParams = lp
             setOnClickListener { v ->
@@ -971,16 +1620,17 @@ class NexusKeyboardSurface(
                 true
             }
         }
-        bottom.addView(shiftKeyView)
+        shiftKeyView = shiftView
+        bottom.addView(shiftView)
 
-        codeToggleKeyView = TextView(context).apply {
+        val deckToggle = TextView(context).apply {
             gravity = Gravity.CENTER
             setTextColor(theme.accentKeyHex)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             setTypeface(typeface, Typeface.BOLD)
             background = cardDrawable(theme.keySurfaceHex, 8, subtleBorder(theme))
-            contentDescription = "Toggle code and consumer deck"
-            val lp = LayoutParams(0, rowHeightPx, 1.25f)
+            contentDescription = "Toggle code symbols and consumer alpha deck"
+            val lp = LinearLayout.LayoutParams(0, rowHeightPx, 1.15f)
             lp.setMargins(dp(2), dp(3), dp(2), dp(3))
             layoutParams = lp
             setOnClickListener { v ->
@@ -989,21 +1639,60 @@ class NexusKeyboardSurface(
                 onRequestStructureRebuild()
             }
         }
-        bottom.addView(codeToggleKeyView)
+        codeToggleKeyView = deckToggle
+        bottom.addView(deckToggle)
 
-        val commaKey = createPunctKey(",", theme, rowHeightPx, 0.85f)
-        bottom.addView(commaKey)
+        bottom.addView(createPunctKey(",", theme, rowHeightPx, 0.85f))
 
-        // Ergonomic Spacebar + Horizontal Precision Cursor Trackpad
+        if (isSplit && prefs.dualSpacebars) {
+            bottom.addView(createTrackpadSpacebar(theme, rowHeightPx, 2.3f, prefs))
+            bottom.addView(buildSplitCenterGapOrMicroSpine(4, rowHeightPx, showMicroSpine, splitGutterDp, theme))
+            bottom.addView(createTrackpadSpacebar(theme, rowHeightPx, 2.3f, prefs))
+        } else {
+            bottom.addView(createTrackpadSpacebar(theme, rowHeightPx, 4.3f, prefs))
+        }
+
+        bottom.addView(createPunctKey(".", theme, rowHeightPx, 0.85f))
+        bottom.addView(createSwipeDeleteBackspaceKey(theme, rowHeightPx, 1.35f))
+
+        val enterView = TextView(context).apply {
+            text = "⏎"
+            gravity = Gravity.CENTER
+            setTextColor(theme.backgroundHex)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+            setTypeface(typeface, Typeface.BOLD)
+            background = cardDrawable(theme.accentKeyHex, 8)
+            contentDescription = AccessibilityKeyDescriber.describeKey("⏎")
+            val lp = LinearLayout.LayoutParams(0, rowHeightPx, 1.35f)
+            lp.setMargins(dp(2), dp(3), dp(2), dp(3))
+            layoutParams = lp
+            setOnClickListener { v ->
+                hapticTap(v)
+                session.performExplicitEnterAction(getEditorImeOptions())
+                refreshDynamicStateInPlace()
+            }
+        }
+        bottom.addView(enterView)
+        return bottom
+    }
+
+    private fun createTrackpadSpacebar(
+        theme: KeyboardThemeId,
+        rowHeightPx: Int,
+        weight: Float,
+        prefs: KeyboardPreferencesSnapshot
+    ): TextView {
         var lastX = 0f
         var dragged = false
-        spacebarView = TextView(context).apply {
+        val sb = TextView(context).apply {
             gravity = Gravity.CENTER
-            setTextColor(theme.primaryTextHex)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setTextColor(theme.secondaryTextHex)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             background = cardDrawable(theme.keySurfaceHex, 8, subtleBorder(theme))
             contentDescription = "Spacebar and horizontal cursor trackpad"
-            val lp = LayoutParams(0, rowHeightPx, 4.1f)
+            val lp = LinearLayout.LayoutParams(0, rowHeightPx, weight)
             lp.setMargins(dp(2), dp(3), dp(2), dp(3))
             layoutParams = lp
             setOnTouchListener { v, ev ->
@@ -1023,80 +1712,151 @@ class NexusKeyboardSurface(
                         val steps = trackpadController.onHorizontalDrag(deltaDp)
                         if (steps != 0) {
                             dragged = true
-                            session.moveCursor(steps)
+                            text = "◀ Scrubbing ▶"
+                            val extend = session.isShiftLatched || session.isCapsLock
+                            onScrubSelectionTrackpad(steps, extend)
                             hapticTick(v)
                         }
                         true
                     }
                     MotionEvent.ACTION_UP -> {
                         v.background = cardDrawable(theme.keySurfaceHex, 8, subtleBorder(theme))
-                        setTextColor(theme.primaryTextHex)
+                        setTextColor(theme.secondaryTextHex)
                         if (!dragged) {
-                            session.commitText(" ", 1)
-                            refreshDynamicStateInPlace()
+                            handleSpacebarTap(prefs.doubleSpacePeriod)
                         }
+                        refreshDynamicStateInPlace()
                         true
                     }
                     MotionEvent.ACTION_CANCEL -> {
                         v.background = cardDrawable(theme.keySurfaceHex, 8, subtleBorder(theme))
-                        setTextColor(theme.primaryTextHex)
+                        setTextColor(theme.secondaryTextHex)
+                        refreshDynamicStateInPlace()
                         true
                     }
                     else -> false
                 }
             }
         }
-        bottom.addView(spacebarView)
+        spacebarViews.add(sb)
+        return sb
+    }
 
-        val dotKey = createPunctKey(".", theme, rowHeightPx, 0.85f)
-        bottom.addView(dotKey)
+    private fun handleSpacebarTap(doubleSpacePeriod: Boolean) {
+        val now = SystemClock.uptimeMillis()
+        val privacyBypass = session.currentPrivacyAssessment.isRedactedSensitiveField
+        if (doubleSpacePeriod && !privacyBypass && (now - lastSpaceTapUptimeMs) <= 280L) {
+            val cur = session.getCurrentText()
+            if (cur.length >= 2 && cur[cur.length - 1] == ' ' && cur[cur.length - 2].isLetterOrDigit()) {
+                session.deleteSurroundingText(1, 0)
+                session.commitText(". ", 1)
+                lastSpaceTapUptimeMs = 0L
+                return
+            }
+        }
+        lastSpaceTapUptimeMs = now
+        session.commitText(" ", 1)
+    }
 
-        // Press-and-Hold Accelerating Auto-Repeat Backspace!
-        val bkspView = TextView(context).apply {
+    /**
+     * Reversible Left-Swipe Backspace Word-Delete + 380ms Stationary Hold Auto-Repeat.
+     * Slide left to preview multi-word highlight (`-1w`, `-2w`); slide back right to 0 to cancel!
+     */
+    private fun createSwipeDeleteBackspaceKey(
+        theme: KeyboardThemeId,
+        rowHeightPx: Int,
+        weight: Float
+    ): TextView {
+        val swipeSlopPx = dp(14).toFloat()
+        val wordStepPx = dp(26).toFloat()
+        var downX = 0f
+        var enteredSwipe = false
+        var didRepeat = false
+        var swipedWords = 0
+        var repeatTicks = 0
+
+        val bksp = TextView(context).apply {
             text = "⌫"
             gravity = Gravity.CENTER
             setTextColor(theme.primaryTextHex)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16.5f)
             background = cardDrawable(theme.keySurfaceHex, 8, subtleBorder(theme))
             contentDescription = AccessibilityKeyDescriber.describeKey("⌫")
-            val lp = LayoutParams(0, rowHeightPx, 1.35f)
+            val lp = LinearLayout.LayoutParams(0, rowHeightPx, weight)
             lp.setMargins(dp(2), dp(3), dp(2), dp(3))
             layoutParams = lp
         }
-        var repeatCount = 0
-        attachAutoRepeatTouch(
-            view = bkspView,
-            theme = theme,
-            onDownReset = { repeatCount = 0 },
-            onRepeatTick = {
-                repeatCount++
-                val chunk = if (repeatCount > 14) 2 else 1
-                session.deleteSurroundingText(chunk, 0)
-                refreshDynamicStateInPlace()
-            }
-        )
-        bottom.addView(bkspView)
+        backspaceKeyView = bksp
 
-        val enterView = TextView(context).apply {
-            text = "⏎"
-            gravity = Gravity.CENTER
-            setTextColor(theme.backgroundHex)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
-            setTypeface(typeface, Typeface.BOLD)
-            background = cardDrawable(theme.accentKeyHex, 8)
-            contentDescription = AccessibilityKeyDescriber.describeKey("⏎")
-            val lp = LayoutParams(0, rowHeightPx, 1.4f)
-            lp.setMargins(dp(2), dp(3), dp(2), dp(3))
-            layoutParams = lp
-            setOnClickListener { v ->
-                hapticTap(v)
-                session.performExplicitEnterAction(getEditorImeOptions())
+        val repeatRunnable = object : Runnable {
+            override fun run() {
+                if (!bksp.isAttachedToWindow || enteredSwipe) return
+                didRepeat = true
+                repeatTicks++
+                hapticTick(bksp)
+                session.deleteSurroundingText(if (repeatTicks > 14) 2 else 1, 0)
                 refreshDynamicStateInPlace()
+                uiHandler.postDelayed(this, 50L)
             }
         }
-        bottom.addView(enterView)
 
-        return bottom
+        bksp.setOnTouchListener { v, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    hapticTap(v)
+                    downX = ev.x
+                    enteredSwipe = false
+                    didRepeat = false
+                    swipedWords = 0
+                    repeatTicks = 0
+                    v.background = cardDrawable(theme.accentKeyHex, 8)
+                    bksp.setTextColor(theme.backgroundHex)
+                    uiHandler.removeCallbacks(repeatRunnable)
+                    uiHandler.postDelayed(repeatRunnable, ViewConfiguration.getLongPressTimeout().toLong().coerceAtMost(380L))
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = ev.x - downX
+                    if (!enteredSwipe && !didRepeat && dx < -swipeSlopPx) {
+                        enteredSwipe = true
+                        uiHandler.removeCallbacks(repeatRunnable)
+                        onSwipeWordPreview(0)
+                    }
+                    if (enteredSwipe) {
+                        val leftPx = (downX - ev.x).coerceAtLeast(0f)
+                        val targetWords = (leftPx / wordStepPx).roundToInt().coerceIn(0, 24)
+                        if (targetWords != swipedWords) {
+                            swipedWords = targetWords
+                            bksp.text = if (targetWords > 0) "-${targetWords}w" else "⌫"
+                            v.background = cardDrawable(
+                                if (targetWords > 0) 0xFFE05656.toInt() else theme.keySurfaceHex,
+                                8,
+                                subtleBorder(theme)
+                            )
+                            bksp.setTextColor(theme.primaryTextHex)
+                            onSwipeWordPreview(targetWords)
+                            hapticTick(v)
+                        }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    uiHandler.removeCallbacks(repeatRunnable)
+                    bksp.text = "⌫"
+                    v.background = cardDrawable(theme.keySurfaceHex, 8, subtleBorder(theme))
+                    bksp.setTextColor(theme.primaryTextHex)
+                    if (enteredSwipe) {
+                        onSwipeWordCommit(if (ev.actionMasked == MotionEvent.ACTION_UP) swipedWords else 0)
+                    } else if (!didRepeat && ev.actionMasked == MotionEvent.ACTION_UP) {
+                        session.deleteSurroundingText(1, 0)
+                    }
+                    refreshDynamicStateInPlace()
+                    true
+                }
+                else -> false
+            }
+        }
+        return bksp
     }
 
     private fun createPunctKey(symbol: String, theme: KeyboardThemeId, heightPx: Int, weight: Float): TextView =
@@ -1107,7 +1867,7 @@ class NexusKeyboardSurface(
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             background = cardDrawable(theme.keySurfaceHex, 8, subtleBorder(theme))
             contentDescription = symbol
-            val lp = LayoutParams(0, heightPx, weight)
+            val lp = LinearLayout.LayoutParams(0, heightPx, weight)
             lp.setMargins(dp(2), dp(3), dp(2), dp(3))
             layoutParams = lp
             setOnClickListener { v ->
@@ -1117,66 +1877,44 @@ class NexusKeyboardSurface(
             }
         }
 
-    private fun attachAutoRepeatTouch(
-        view: TextView,
-        theme: KeyboardThemeId,
-        onDownReset: () -> Unit = {},
-        onRepeatTick: () -> Unit
-    ) {
-        val repeatRunnable = object : Runnable {
-            override fun run() {
-                if (!view.isAttachedToWindow) return
-                hapticTick(view)
-                onRepeatTick()
-                uiHandler.postDelayed(this, 45L)
-            }
-        }
-        view.setOnTouchListener { v, ev ->
-            when (ev.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    hapticTap(v)
-                    v.background = cardDrawable(theme.accentKeyHex, 8)
-                    view.setTextColor(theme.backgroundHex)
-                    onDownReset()
-                    onRepeatTick()
-                    uiHandler.removeCallbacks(repeatRunnable)
-                    uiHandler.postDelayed(repeatRunnable, ViewConfiguration.getLongPressTimeout().toLong().coerceAtMost(380L))
-                    true
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    uiHandler.removeCallbacks(repeatRunnable)
-                    v.background = cardDrawable(theme.keySurfaceHex, 8, subtleBorder(theme))
-                    view.setTextColor(theme.primaryTextHex)
-                    true
-                }
-                else -> false
-            }
-        }
-    }
-
     /**
      * Explicit user-initiated clipboard read (ZERO background OnPrimaryClipChangedListener!).
-     * Prevents Android 12–17 background clipboard toast spam while preserving secret redaction.
      */
-    private fun performExplicitSafePaste() {
+    private fun performExplicitSafePaste(learnToo: Boolean) {
         if (session.currentPrivacyAssessment.isRedactedSensitiveField) return
-        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
-        val clip = cm.primaryClip ?: return
-        val desc = clip.description
-        val isSensitiveExtra = if (Build.VERSION.SDK_INT >= 33) {
-            desc?.extras?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE, false) ?: false
-        } else {
-            desc?.extras?.getBoolean("android.content.extra.IS_SENSITIVE", false) ?: false
-        }
-        if (isSensitiveExtra) return
-        val raw = clip.getItemAt(0)?.text?.toString() ?: return
-        if (raw.isBlank()) return
+        val (raw, isSensitive) = readClipboardExplicitly() ?: return
+        if (isSensitive || raw.isBlank()) return
         session.clipboardBuffer.recordCopiedText(
             text = raw,
             isExtraSensitiveFlagSet = false,
             isCurrentFieldSensitive = false
         )
-        session.commitLiteralToken(LiteralIdentifierGuard.sanitizeNoAutoNewline(raw), 1)
+        val clean = LiteralIdentifierGuard.sanitizeNoAutoNewline(raw)
+        onCommitReviewedResult(clean)
+        if (learnToo) {
+            onExplicitLearnClipboard(clean, false)
+        }
+    }
+
+    private fun triggerExplicitClipboardTraining() {
+        if (session.currentPrivacyAssessment.isRedactedSensitiveField) return
+        val (raw, isSensitive) = readClipboardExplicitly() ?: return
+        onExplicitLearnClipboard(raw, isSensitive)
+    }
+
+    private fun readClipboardExplicitly(): Pair<String, Boolean>? {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return null
+        val desc = cm.primaryClipDescription
+        val isSensitiveExtra = if (Build.VERSION.SDK_INT >= 33) {
+            desc?.extras?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE, false) ?: false
+        } else {
+            desc?.extras?.getBoolean("android.content.extra.IS_SENSITIVE", false) ?: false
+        }
+        if (isSensitiveExtra) return "" to true
+        val clip = cm.primaryClip ?: return null
+        if (clip.itemCount == 0) return null
+        val raw = clip.getItemAt(0)?.text?.toString() ?: return null
+        return raw to false
     }
 
     private fun showEphemeralKeyPreview(text: String) {
@@ -1202,11 +1940,11 @@ class NexusKeyboardSurface(
         if (bold) setTypeface(typeface, Typeface.BOLD)
         background = cardDrawable(
             fillColor = if (accentFill) theme.accentKeyHex else theme.keySurfaceHex,
-            radiusDp = 7,
+            radiusDp = 12,
             strokeColor = if (accentFill) null else subtleBorder(theme)
         )
         setPadding(dp(9), 0, dp(9), 0)
-        val lp = LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, heightPx)
+        val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, heightPx)
         lp.setMargins(dp(2), dp(2), dp(2), dp(2))
         layoutParams = lp
     }

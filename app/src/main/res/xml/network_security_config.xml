@@ -1,7 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
-    <!-- Fail-closed HTTPS everywhere off-device; permit cleartext strictly on 127.0.0.1 loopback IPC -->
-    <base-config cleartextTrafficPermitted="false" />
+    <!-- Android 17 (API 37): Fail-closed HTTPS + system trust anchors & Certificate Transparency off-device;
+         permit cleartext strictly on same-profile 127.0.0.1 / localhost loopback IPC -->
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
     <domain-config cleartextTrafficPermitted="true">
         <domain includeSubdomains="false">127.0.0.1</domain>
         <domain includeSubdomains="false">localhost</domain>

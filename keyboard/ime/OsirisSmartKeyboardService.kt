@@ -3,19 +3,48 @@ package org.osiris.android.keyboard.ime
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
+import android.graphics.Color
 import android.hardware.display.DisplayManager
 import android.inputmethodservice.InputMethodService
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.provider.Settings
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import android.util.Size
 import android.view.Display
 import android.view.KeyEvent
 import android.view.View
+import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.ExtractedTextRequest
+import android.view.inputmethod.InlineSuggestionsRequest
+import android.view.inputmethod.InlineSuggestionsResponse
+import android.widget.LinearLayout
+import android.widget.inline.InlinePresentationSpec
+import androidx.autofill.inline.UiVersions
+import androidx.autofill.inline.v1.InlineSuggestionUi
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import org.osiris.android.execution.AdvanceStepOrchestrator
+import org.osiris.android.execution.FileBackedReceiptChainStore
+import org.osiris.android.execution.HonestWrappedSoftwareEd25519Signer
 import org.osiris.android.execution.NexusDispatchCoordinator
+import org.osiris.android.execution.ProposedAdvanceStep
+import org.osiris.android.execution.SurfaceTrust
+import org.osiris.android.execution.training.BehavioralClipTrainer
+import org.osiris.android.execution.training.ClipTrainingStatus
 import org.osiris.android.governance.AstFirewallSys025
 import org.osiris.android.governance.CapabilityGovernanceEngine
 import org.osiris.android.governance.ClaimsFirewallSys024
@@ -27,6 +56,11 @@ import org.osiris.android.keyboard.consumer.KeyboardThemeId
 import org.osiris.android.keyboard.consumer.OfflineLexiconPredictor
 import org.osiris.android.keyboard.consumer.SafeClipboardBuffer
 import org.osiris.android.keyboard.consumer.TouchPoint
+import org.osiris.android.keyboard.context.AndroidEditorBufferPort
+import org.osiris.android.keyboard.context.ContextScope
+import org.osiris.android.keyboard.context.EditorContextResolver
+import org.osiris.android.keyboard.context.EnhancePreset
+import org.osiris.android.keyboard.context.SovereignTextGuard
 import org.osiris.android.keyboard.decks.AgentDeckAction
 import org.osiris.android.keyboard.decks.DeckId
 import org.osiris.android.keyboard.decks.DeckKeySpec
@@ -38,15 +72,28 @@ import org.osiris.android.keyboard.layout.FoldAdaptiveLayoutEngine
 import org.osiris.android.keyboard.layout.FoldDisplayContext
 import org.osiris.android.keyboard.layout.KeyboardGeometrySpec
 import org.osiris.android.keyboard.layout.OneHandedDock
+import org.osiris.android.keyboard.memory.EdgeMemoryAndProfilingGuard
+import org.osiris.android.keyboard.memory.MemoryPressureAction
 import org.osiris.android.keyboard.privacy.EditorFieldMetadata
 import org.osiris.android.keyboard.privacy.PrivacyAssessment
 import org.osiris.android.keyboard.privacy.PrivacyInputFilter
+import org.osiris.android.keyboard.settings.KeyboardPreferencesSnapshot
+import org.osiris.android.keyboard.settings.KeyboardPreferencesStore
+import org.osiris.android.keyboard.settings.OperatingMode
+import org.osiris.android.keyboard.settings.SubstrateRouteMode
+import org.osiris.android.keyboard.ui.AdvanceStepPill
+import org.osiris.android.keyboard.ui.MorphPreviewState
 import org.osiris.android.keyboard.ui.NexusKeyboardSurface
+import org.osiris.android.keyboard.ui.RibbonMorphState
 import org.osiris.android.keyboard.voice.VoiceCompositionEngine
+import org.osiris.android.keyboard.window.CompositePostureSignal
+import org.osiris.android.keyboard.window.ImeWindowMode
+import org.osiris.android.keyboard.window.ImeWindowModeController
 import org.osiris.android.sdk.DispatchLifecyclePhase
 import org.osiris.android.sdk.DualNodeProbeSnapshot
 import org.osiris.android.sdk.ExecutionAdapterType
 import org.osiris.android.sdk.ImeRuntimeGateway
+import java.io.File
 import java.security.SecureRandom
 import java.util.concurrent.Executors
 
@@ -158,6 +205,10 @@ class ImeCompositionSession(
             ExecutionAdapterType.LOCAL_TERMUX
         }
         return preferredAdapterTarget
+    }
+
+    fun setSubstrateTarget(target: ExecutionAdapterType) {
+        preferredAdapterTarget = target
     }
 
     fun submitSelectedTextForProcessing(
@@ -455,6 +506,7 @@ class ImeCompositionSession(
         val decoded = GlideGestureDecoder.decodeGesture(
             trail = trail,
             keyCenters = keyCenters,
+            dictionary = predictor.vocabularySnapshot(),
             gestureAllowed = currentPrivacyAssessment.predictionsEnabled
         ).firstOrNull() ?: return null
         finishComposingSpan()
@@ -526,88 +578,355 @@ class ImeCompositionSession(
 }
 
 /**
- * Production Android InputMethodService for OSIRIS NEXUS IME (Requirements 1-5, 9, 10).
+ * Production Android 17 (API 37) InputMethodService for OSIRIS NEXUS Keyboard v3.
  *
- * Key upgrades over prototype:
- * - Persistent [NexusKeyboardSurface] with in-place dynamic refresh (zero view-tree rebuild on typing).
- * - Zero passive ClipboardManager listeners (eliminates Android 12–17 background toast spam).
- * - Non-blocking background dispatch to [NexusDispatchCoordinator] (`@beta` RTX 5070 Ti & `@alpha` Edge).
+ * Enforces:
+ * - Samsung One UI 9 + Android 17 edge-to-edge 52dp bottom navigation-bar clearance (`bottomNavSpacerView`).
+ * - Six Fold 8 postures + App Bubbles non-exclusive window focus + Floating `TOUCHABLE_INSETS_REGION` pass-through.
+ * - OS-mediated `InlineSuggestionsRequest` (Screenshot / autofill chips) with zero passive ClipboardManager polling.
+ * - Governed `Auto Enhance` & bounded `Auto Advance` (`k <= 3`, `120s`) with `<80ms` `@β-5070Ti -> @α` failover.
+ * - Android 17 RAM-scaled `EdgeMemoryAndProfilingGuard` + mandatory `onFinishInput()` undo zeroization.
  */
 class OsirisSmartKeyboardService : InputMethodService() {
 
     val session = ImeCompositionSession()
+    val windowModeController = ImeWindowModeController()
+    val contextResolver = EditorContextResolver()
+
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val serviceJob = SupervisorJob()
+    private val serviceScope = CoroutineScope(Dispatchers.Main.immediate + serviceJob)
     private val dispatchExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "osiris-nexus-ime-dispatch").apply { isDaemon = true }
     }
 
+    private lateinit var advanceOrchestrator: AdvanceStepOrchestrator
+    private lateinit var behavioralClipTrainer: BehavioralClipTrainer
+
+    private var rootImeWrapper: LinearLayout? = null
+    private var bottomNavSpacerView: View? = null
     private var surface: NexusKeyboardSurface? = null
     private var speechRecognizer: SpeechRecognizer? = null
     private var currentGeometry: KeyboardGeometrySpec? = null
-    private var userOneHanded: OneHandedDock = OneHandedDock.NONE
-    private var userFloating: Boolean = false
+    private val inlineSuggestionViews = mutableListOf<View>()
+    private val tmpWindowLoc = IntArray(2)
+
+    private var activeMorphState: RibbonMorphState = RibbonMorphState.TYPING_DEFAULT
+    private var morphPreviewState: MorphPreviewState = MorphPreviewState()
+    private var activeAiJob: Job? = null
+
+    private var trackpadAnchor: Int = -1
+    private var trackpadFocus: Int = -1
+    private var swipeDeleteAnchorEnd: Int = -1
+    private var swipeDeleteWordStarts: List<Int> = emptyList()
 
     override fun onCreate() {
         super.onCreate()
+        val prefs = KeyboardPreferencesStore.ensureLoaded(applicationContext)
+        session.selectTheme(prefs.theme)
+        windowModeController.syncBucketPreferences(
+            coverMode = prefs.coverDefaultMode,
+            unfoldedMode = prefs.unfoldedDefaultMode,
+            tabletopMode = prefs.tabletopDefaultMode,
+            heightScale = prefs.heightScale,
+            splitGutterDp = prefs.splitGutterDp
+        )
+
+        val storageCtx = createDeviceProtectedStorageContext() ?: applicationContext
+        val chainStore = FileBackedReceiptChainStore(File(storageCtx.filesDir, "osiris_ime_receipts.jsonl"))
+        val wrappedSigner = HonestWrappedSoftwareEd25519Signer()
+        advanceOrchestrator = AdvanceStepOrchestrator(chainStore = chainStore, signer = wrappedSigner)
+        behavioralClipTrainer = BehavioralClipTrainer(chainStore = chainStore, signer = wrappedSigner)
+
         session.bindHostConnection(AndroidInputConnectionAdapter { currentInputConnection })
         session.runtimeGateway = NexusDispatchCoordinator(governanceEngine = session.governanceEngine)
+        EdgeMemoryAndProfilingGuard.probeProfilingManagerService(applicationContext)
+
+        serviceScope.launch {
+            KeyboardPreferencesStore.state.collect { updated ->
+                applyPreferencesUpdate(updated)
+            }
+        }
         triggerDualNodeProbeAsync()
     }
 
     override fun onCreateInputView(): View {
+        configureEdgeToEdgeImeWindow()
+        val signal = buildCompositePostureSignal(resources.configuration)
+        windowModeController.onPostureSignalChanged(signal)
         val geom = FoldAdaptiveLayoutEngine.computeGeometry(buildFoldDisplayContext(resources.configuration))
         currentGeometry = geom
-        val view = NexusKeyboardSurface(
+
+        val keyboardView = NexusKeyboardSurface(
             context = this,
             session = session,
+            getWindowUiState = { windowModeController.state.value },
+            getPreferences = { KeyboardPreferencesStore.state.value },
+            getMorphState = { activeMorphState },
+            getMorphPreview = { morphPreviewState },
+            getInlineSuggestionViews = { inlineSuggestionViews.toList() },
+            canUndoProvider = { contextResolver.canUndo() },
+            onMorphStateChange = { next -> updateMorphState(next) },
+            onSelectWindowMode = { mode ->
+                windowModeController.setWindowMode(mode)
+                syncBottomSystemBarSpacer()
+                rebindSurfaceStructure()
+                window?.window?.decorView?.requestLayout()
+            },
+            onToggleSplitSpine = {
+                windowModeController.toggleSplitSpine()
+                KeyboardPreferencesStore.update(applicationContext) {
+                    it.copy(unfoldedDefaultMode = windowModeController.state.value.activeMode)
+                }
+                rebindSurfaceStructure()
+            },
+            onFlipOneHandedSide = {
+                windowModeController.flipOneHandedSide()
+                rebindSurfaceStructure()
+            },
+            onExitSpecialWindowMode = {
+                windowModeController.exitSpecialWindowMode()
+                syncBottomSystemBarSpacer()
+                rebindSurfaceStructure()
+                window?.window?.decorView?.requestLayout()
+            },
+            onFloatingDragDelta = { dx, dy ->
+                val decor = window?.window?.decorView
+                if (decor != null) {
+                    windowModeController.onFloatingDragDelta(
+                        dxPx = dx,
+                        dyPx = dy,
+                        decorWidthPx = decor.width,
+                        decorHeightPx = decor.height,
+                        density = resources.displayMetrics.density
+                    )
+                    surface?.refreshDynamicStateInPlace()
+                    decor.requestLayout()
+                }
+            },
+            onFloatingDragEnd = {
+                windowModeController.onFloatingDragEnd()
+                syncBottomSystemBarSpacer()
+                rebindSurfaceStructure()
+                window?.window?.decorView?.requestLayout()
+            },
+            onCycleSubstrateRoute = {
+                KeyboardPreferencesStore.update(applicationContext) { prefs ->
+                    val nextRoute = prefs.substrateRouteMode.next()
+                    session.setSubstrateTarget(
+                        if (nextRoute == SubstrateRouteMode.ALPHA_LOCAL) {
+                            ExecutionAdapterType.LOCAL_TERMUX
+                        } else {
+                            ExecutionAdapterType.REMOTE_CLOUD_WORKER
+                        }
+                    )
+                    prefs.copy(substrateRouteMode = nextRoute)
+                }
+            },
+            onOpenAutoEnhance = { handleOpenAutoEnhance() },
+            onOpenAutoAdvance = { handleOpenAutoAdvance() },
+            onDraftInstructionChanged = { draft ->
+                morphPreviewState = morphPreviewState.copy(draftInstruction = draft)
+            },
+            onRunEnhanceRequest = { instruction, scope, preset ->
+                launchEnhanceCoroutine(instruction, scope, preset)
+            },
+            onToggleEnhanceScope = {
+                val nextScope = if (morphPreviewState.activeScope == ContextScope.FULL_FIELD) {
+                    ContextScope.SELECTED_SPAN
+                } else {
+                    ContextScope.FULL_FIELD
+                }
+                morphPreviewState = morphPreviewState.copy(activeScope = nextScope, previewText = "")
+                surface?.refreshDynamicStateInPlace()
+            },
+            onSelectPreset = { preset ->
+                morphPreviewState = morphPreviewState.copy(activePreset = preset)
+            },
+            onCommitReviewedResult = { reviewed ->
+                commitReviewedTextIntoHost(reviewed)
+            },
+            onUndoTap = {
+                contextResolver.undo(currentInputConnection, currentInputEditorInfo)
+                surface?.refreshDynamicStateInPlace()
+            },
+            onSwipeWordPreview = { words -> handleSwipeDeletePreview(words) },
+            onSwipeWordCommit = { words -> handleSwipeDeleteCommit(words) },
+            onScrubSelectionTrackpad = { steps, extend -> handleTrackpadSelectionScrub(steps, extend) },
+            onPerformContextMenuAction = { menuId -> currentInputConnection?.performContextMenuAction(menuId) },
+            onExplicitLearnClipboard = { raw, isSens -> handleExplicitClipboardLearn(raw, isSens) },
+            onOpenSettingsActivity = { launchSettingsActivity() },
             onRequestStructureRebuild = { rebindSurfaceStructure() },
-            onCycleOneHanded = { cycleOneHandedPosture() },
             onToggleVoiceMic = {
                 if (session.voiceEngine.isMicrophoneActive) stopVoiceDictation() else startExplicitVoiceDictation()
             },
             onConfirmDispatchAsync = { triggerConfirmedDispatchAsync() },
             onProbeDualNodesAsync = { triggerDualNodeProbeAsync() },
             onCancelDispatchAsync = {
+                activeAiJob?.cancel()
                 session.cancelStagedOrRunningIntent()
                 surface?.refreshDynamicStateInPlace()
             },
-            getEditorImeOptions = { currentInputEditorInfo?.imeOptions ?: 0 },
-            getOneHandedDock = { userOneHanded }
+            getEditorImeOptions = { currentInputEditorInfo?.imeOptions ?: 0 }
         )
-        view.bindOrUpdate(geom)
-        surface = view
-        return view
+        keyboardView.bindOrUpdate(geom)
+        surface = keyboardView
+
+        val spacer = View(this).apply {
+            setBackgroundColor(Color.parseColor("#0B0F15"))
+            isClickable = true
+            isFocusable = false
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                resolveBottomSystemBarInsetPx()
+            )
+        }
+        bottomNavSpacerView = spacer
+
+        val wrapper = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(
+                if (isFloatingModeActive()) Color.TRANSPARENT else session.activeTheme.backgroundHex
+            )
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            addView(
+                keyboardView,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            )
+            addView(spacer)
+        }
+        rootImeWrapper = wrapper
+
+        window?.window?.decorView?.let { decor ->
+            ViewCompat.setOnApplyWindowInsetsListener(decor) { v, insets ->
+                syncBottomSystemBarSpacer()
+                ViewCompat.onApplyWindowInsets(v, insets)
+            }
+            decor.post {
+                ViewCompat.requestApplyInsets(decor)
+                syncBottomSystemBarSpacer()
+            }
+        }
+        return wrapper
+    }
+
+    override fun onWindowShown() {
+        super.onWindowShown()
+        windowModeController.onWindowFocusChanged(true)
+        configureEdgeToEdgeImeWindow()
+        syncBottomSystemBarSpacer()
+    }
+
+    override fun onWindowHidden() {
+        windowModeController.onWindowFocusChanged(false)
+        stopVoiceDictation()
+        super.onWindowHidden()
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        windowModeController.onPostureSignalChanged(buildCompositePostureSignal(newConfig))
         val geom = FoldAdaptiveLayoutEngine.computeGeometry(buildFoldDisplayContext(newConfig))
         currentGeometry = geom
         surface?.bindOrUpdate(geom)
+        window?.window?.decorView?.post { syncBottomSystemBarSpacer() }
+    }
+
+    override fun onComputeInsets(outInsets: Insets) {
+        super.onComputeInsets(outInsets)
+        val decor = window?.window?.decorView ?: return
+        val wrapper = rootImeWrapper
+        val measuredTop = if (!isFloatingModeActive() && wrapper != null && wrapper.height > 0 && decor.height > 0) {
+            wrapper.getLocationInWindow(tmpWindowLoc)
+            tmpWindowLoc[1].coerceIn(0, decor.height)
+        } else {
+            null
+        }
+        windowModeController.computeAndApplyInsets(
+            outInsets = outInsets,
+            decorWidthPx = decor.width,
+            decorHeightPx = decor.height,
+            navBarBottomInsetPx = resolveBottomSystemBarInsetPx(),
+            density = resources.displayMetrics.density,
+            measuredWrapperTopYPx = measuredTop
+        )
+    }
+
+    override fun onCreateInlineSuggestionsRequest(uiExtras: Bundle): InlineSuggestionsRequest {
+        val density = resources.displayMetrics.density
+        val minSize = Size((64 * density).toInt(), (30 * density).toInt())
+        val maxSize = Size((240 * density).toInt(), (36 * density).toInt())
+        val styles = UiVersions.newStylesBuilder()
+            .addStyle(InlineSuggestionUi.newStyleBuilder().build())
+            .build()
+        val spec = InlinePresentationSpec.Builder(minSize, maxSize).setStyle(styles).build()
+        return InlineSuggestionsRequest.Builder(listOf(spec)).setMaxSuggestionCount(2).build()
+    }
+
+    override fun onInlineSuggestionsResponse(response: InlineSuggestionsResponse): Boolean {
+        inlineSuggestionViews.clear()
+        if (session.currentPrivacyAssessment.isRedactedSensitiveField) {
+            surface?.refreshDynamicStateInPlace()
+            return false
+        }
+        val suggestions = response.inlineSuggestions
+        if (suggestions.isEmpty()) {
+            surface?.refreshDynamicStateInPlace()
+            return false
+        }
+        val wrapSize = Size(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        suggestions.forEach { suggestion ->
+            suggestion.inflate(this, wrapSize, mainExecutor) { inflatedView ->
+                if (inflatedView != null && !session.currentPrivacyAssessment.isRedactedSensitiveField) {
+                    inlineSuggestionViews.add(inflatedView)
+                    surface?.refreshDynamicStateInPlace()
+                }
+            }
+        }
+        return true
     }
 
     override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
         super.onStartInput(attribute, restarting)
+        trackpadAnchor = -1
+        trackpadFocus = -1
+        swipeDeleteAnchorEnd = -1
+        swipeDeleteWordStarts = emptyList()
+
         session.bindHostConnection(AndroidInputConnectionAdapter { currentInputConnection })
         val pkg = attribute?.packageName ?: "unknown"
         val inputType = attribute?.inputType ?: PrivacyInputFilter.TYPE_CLASS_TEXT
         val imeOptions = attribute?.imeOptions ?: 0
         val noPersonalizedLearning =
             (imeOptions and PrivacyInputFilter.IME_FLAG_NO_PERSONALIZED_LEARNING) != 0
+        val guardEval = SovereignTextGuard.evaluatePrivacy(attribute)
         session.onStartInputField(
             EditorFieldMetadata(
                 hostPackageName = pkg,
                 inputTypeFlags = inputType,
-                isPasswordOrPinVariation = PrivacyInputFilter.isSensitiveInputType(inputType),
+                isPasswordOrPinVariation = PrivacyInputFilter.isSensitiveInputType(inputType) || guardEval.bypass,
                 isNoPersonalizedLearning = noPersonalizedLearning,
                 imeOptionsFlags = imeOptions
             )
         )
+        if (session.currentPrivacyAssessment.isRedactedSensitiveField) {
+            inlineSuggestionViews.clear()
+            contextResolver.zeroizeSession()
+            updateMorphState(RibbonMorphState.TYPING_DEFAULT)
+        }
         surface?.refreshDynamicStateInPlace()
     }
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
+        configureEdgeToEdgeImeWindow()
+        syncBottomSystemBarSpacer()
         triggerDualNodeProbeAsync()
         surface?.refreshDynamicStateInPlace()
     }
@@ -625,32 +944,418 @@ class OsirisSmartKeyboardService : InputMethodService() {
     }
 
     override fun onFinishInput() {
+        activeAiJob?.cancel()
+        inlineSuggestionViews.clear()
+        contextResolver.zeroizeSession()
         session.finishComposingSpan()
-        if (session.currentPrivacyAssessment.isRedactedSensitiveField) {
+        if (session.currentPrivacyAssessment.isRedactedSensitiveField ||
+            EdgeMemoryAndProfilingGuard.shouldPreemptivelyTrimHeap()
+        ) {
             session.clearBuffer()
             session.clipboardBuffer.clearAll()
         }
+        updateMorphState(RibbonMorphState.TYPING_DEFAULT)
         stopVoiceDictation()
         super.onFinishInput()
     }
 
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        when (EdgeMemoryAndProfilingGuard.evaluateTrimLevel(level)) {
+            MemoryPressureAction.ZEROIZE_ALL_BUFFERS -> {
+                inlineSuggestionViews.clear()
+                contextResolver.zeroizeSession()
+                session.clearBuffer()
+                session.clipboardBuffer.clearAll()
+            }
+            MemoryPressureAction.TRIM_EPHEMERAL_CACHES -> {
+                inlineSuggestionViews.clear()
+                contextResolver.zeroizeSession()
+            }
+            MemoryPressureAction.NONE -> Unit
+        }
+    }
+
     override fun onDestroy() {
+        activeAiJob?.cancel()
         stopVoiceDictation()
+        contextResolver.zeroizeSession()
+        serviceScope.cancel()
         dispatchExecutor.shutdownNow()
         super.onDestroy()
     }
 
-    private fun rebindSurfaceStructure() {
-        val geom = currentGeometry ?: FoldAdaptiveLayoutEngine.computeGeometry(buildFoldDisplayContext(resources.configuration))
-        surface?.bindOrUpdate(geom)
+    private fun applyPreferencesUpdate(prefs: KeyboardPreferencesSnapshot) {
+        session.selectTheme(prefs.theme)
+        windowModeController.syncBucketPreferences(
+            coverMode = prefs.coverDefaultMode,
+            unfoldedMode = prefs.unfoldedDefaultMode,
+            tabletopMode = prefs.tabletopDefaultMode,
+            heightScale = prefs.heightScale,
+            splitGutterDp = prefs.splitGutterDp
+        )
+        rootImeWrapper?.setBackgroundColor(
+            if (isFloatingModeActive()) Color.TRANSPARENT else prefs.theme.backgroundHex
+        )
+        bottomNavSpacerView?.setBackgroundColor(
+            if (isFloatingModeActive()) Color.TRANSPARENT else prefs.theme.backgroundHex
+        )
+        rebindSurfaceStructure()
+        syncBottomSystemBarSpacer()
     }
 
-    private fun cycleOneHandedPosture() {
-        userOneHanded = when (userOneHanded) {
-            OneHandedDock.NONE -> OneHandedDock.RIGHT
-            OneHandedDock.RIGHT -> OneHandedDock.LEFT
-            OneHandedDock.LEFT -> OneHandedDock.NONE
+    private fun updateMorphState(next: RibbonMorphState) {
+        activeMorphState = next
+        val expanded = next == RibbonMorphState.AUTO_ENHANCE_INLINE ||
+            next == RibbonMorphState.AUTO_ADVANCE_INLINE
+        windowModeController.setMorphBarExpanded(expanded)
+        rebindSurfaceStructure()
+        window?.window?.decorView?.requestLayout()
+    }
+
+    private fun handleOpenAutoEnhance() {
+        if (session.currentPrivacyAssessment.isRedactedSensitiveField) return
+        val fresh = contextResolver.resolve(currentInputConnection, currentInputEditorInfo)
+        if (fresh.privacy.bypass) return
+        morphPreviewState = MorphPreviewState(
+            isStreaming = false,
+            activeScope = fresh.activeScope,
+            canToggleScope = fresh.canToggleSelectionVsFull,
+            activePreset = EnhancePreset.GROUNDED_SYS024,
+            draftInstruction = "",
+            previewText = "",
+            sys024Clean = true,
+            statusHint = when (fresh.activeScope) {
+                ContextScope.PROMPT_TO_DRAFT -> "Describe what to write below"
+                ContextScope.SELECTED_SPAN -> "Tap a preset to refine highlighted selection"
+                ContextScope.FULL_FIELD -> "Tap a preset to polish full draft"
+            }
+        )
+        updateMorphState(RibbonMorphState.AUTO_ENHANCE_INLINE)
+    }
+
+    private fun launchEnhanceCoroutine(
+        instruction: String,
+        scope: ContextScope,
+        preset: EnhancePreset
+    ) {
+        if (session.currentPrivacyAssessment.isRedactedSensitiveField) return
+        val prefs = KeyboardPreferencesStore.state.value
+        if (prefs.operatingMode == OperatingMode.AIR_GAPPED_STRICT ||
+            prefs.substrateRouteMode == SubstrateRouteMode.AIR_GAPPED
+        ) return
+
+        val resolved = contextResolver.resolve(currentInputConnection, currentInputEditorInfo)
+        if (resolved.privacy.bypass) return
+        val targetDraft = resolved.targetPayload(overrideScope = scope).ifBlank { session.getCurrentText() }
+
+        activeAiJob?.cancel()
+        morphPreviewState = morphPreviewState.copy(
+            isStreaming = true,
+            activeScope = scope,
+            activePreset = preset,
+            previewText = "",
+            routedSubstrateBadge = prefs.substrateRouteMode.badge
+        )
+        surface?.refreshDynamicStateInPlace()
+
+        activeAiJob = serviceScope.launch {
+            val preferBeta = prefs.substrateRouteMode != SubstrateRouteMode.ALPHA_LOCAL
+            val forceAlpha = prefs.substrateRouteMode == SubstrateRouteMode.ALPHA_LOCAL
+            val res = advanceOrchestrator.dispatchEnhance(
+                rawDraftOrPrompt = targetDraft,
+                instructionPrompt = instruction,
+                scopeWireId = scope.name.lowercase(),
+                presetWireId = preset.wireId,
+                preferBetaTunnel = preferBeta,
+                forceAlphaOnly = forceAlpha,
+                targetPackage = currentInputEditorInfo?.packageName ?: packageName,
+                cursorSelection = scope.name
+            )
+            val audit = SovereignTextGuard.auditAndSanitize(
+                res.reviewedInsertText,
+                checkAstPrimitives = preset == EnhancePreset.CODE_QASM_DNA
+            )
+            morphPreviewState = morphPreviewState.copy(
+                isStreaming = false,
+                previewText = audit.sanitizedText,
+                sys024Clean = audit.violations.none { it.startsWith("SYS-024") },
+                actionFingerprintShort = res.actionFingerprint.take(10),
+                routedSubstrateBadge = res.routedSubstrateId,
+                statusHint = res.haltReason ?: ""
+            )
+            surface?.refreshDynamicStateInPlace()
         }
+    }
+
+    private fun handleOpenAutoAdvance() {
+        if (session.currentPrivacyAssessment.isRedactedSensitiveField) return
+        val prefs = KeyboardPreferencesStore.state.value
+        if (prefs.operatingMode == OperatingMode.AIR_GAPPED_STRICT ||
+            prefs.substrateRouteMode == SubstrateRouteMode.AIR_GAPPED
+        ) return
+
+        val resolved = contextResolver.resolve(currentInputConnection, currentInputEditorInfo)
+        if (resolved.privacy.bypass) return
+        val seedText = resolved.targetPayload().ifBlank { session.getCurrentText() }.ifBlank { "/status" }
+
+        val boundedSteps = listOf(
+            ProposedAdvanceStep(
+                index = 1,
+                label = "SYS-024/025 Gate",
+                operation = "preflight_audit",
+                payload = seedText
+            ),
+            ProposedAdvanceStep(
+                index = 2,
+                label = "Synthesize",
+                operation = "grounded_synthesis",
+                payload = seedText
+            )
+        )
+
+        activeAiJob?.cancel()
+        morphPreviewState = MorphPreviewState(
+            isStreaming = true,
+            activeScope = if (resolved.fullText.isBlank()) ContextScope.PROMPT_TO_DRAFT else ContextScope.FULL_FIELD,
+            advanceSteps = emptyList(),
+            remainingSeconds = 120
+        )
+        updateMorphState(RibbonMorphState.AUTO_ADVANCE_INLINE)
+
+        activeAiJob = serviceScope.launch {
+            val preferBeta = prefs.substrateRouteMode != SubstrateRouteMode.ALPHA_LOCAL
+            val pills = mutableListOf<AdvanceStepPill>()
+            val res = advanceOrchestrator.launchBoundedAutoAdvance(
+                proposedSteps = boundedSteps,
+                surfaceTrust = SurfaceTrust.SOVEREIGN_LOCAL,
+                preferBetaTunnel = preferBeta,
+                targetPackage = currentInputEditorInfo?.packageName ?: packageName,
+                cursorSelection = "AUTO_ADVANCE",
+                onStepProgress = { outcome, remSec ->
+                    mainHandler.post {
+                        pills.removeAll { it.index == outcome.index }
+                        pills.add(
+                            AdvanceStepPill(
+                                index = outcome.index,
+                                label = outcome.label,
+                                disposition = outcome.disposition,
+                                completed = outcome.outputText.isNotBlank()
+                            )
+                        )
+                        morphPreviewState = morphPreviewState.copy(
+                            advanceSteps = pills.toList(),
+                            actionFingerprintShort = outcome.actionFingerprint.take(10),
+                            remainingSeconds = remSec
+                        )
+                        surface?.refreshDynamicStateInPlace()
+                    }
+                }
+            )
+            val audit = SovereignTextGuard.auditAndSanitize(res.reviewedInsertText)
+            morphPreviewState = morphPreviewState.copy(
+                isStreaming = false,
+                previewText = audit.sanitizedText,
+                sys024Clean = audit.violations.none { it.startsWith("SYS-024") },
+                actionFingerprintShort = res.actionFingerprint.take(10),
+                statusHint = res.haltReason ?: ""
+            )
+            surface?.refreshDynamicStateInPlace()
+        }
+    }
+
+    private fun commitReviewedTextIntoHost(reviewed: String) {
+        if (session.currentPrivacyAssessment.isRedactedSensitiveField) return
+        val prefs = KeyboardPreferencesStore.state.value
+        val scopeToApply = if (activeMorphState == RibbonMorphState.AUTO_ENHANCE_INLINE) {
+            morphPreviewState.activeScope
+        } else {
+            ContextScope.SELECTED_SPAN
+        }
+        val committed = contextResolver.commitReviewedPrompt(
+            ic = currentInputConnection,
+            editorInfo = currentInputEditorInfo,
+            reviewedText = reviewed,
+            appliedScope = scopeToApply,
+            smartBoundaryPadding = prefs.smartBoundaryPadding
+        )
+        if (!committed) {
+            session.insertExplicitlySelectedResult(reviewed, explicitUserTap = true)
+        }
+        if (activeMorphState == RibbonMorphState.AUTO_ENHANCE_INLINE ||
+            activeMorphState == RibbonMorphState.AUTO_ADVANCE_INLINE
+        ) {
+            updateMorphState(RibbonMorphState.TYPING_DEFAULT)
+        } else {
+            surface?.refreshDynamicStateInPlace()
+        }
+    }
+
+    private fun handleTrackpadSelectionScrub(deltaSteps: Int, extendSelection: Boolean) {
+        val ic = currentInputConnection ?: return
+        if (deltaSteps == 0) return
+        val bypass = session.currentPrivacyAssessment.isRedactedSensitiveField
+        val extracted = if (!bypass) ic.getExtractedText(ExtractedTextRequest(), 0) else null
+        if (extracted != null && extracted.text != null) {
+            val maxLen = extracted.text.length
+            if (trackpadFocus < 0 || trackpadAnchor < 0) {
+                trackpadAnchor = extracted.selectionStart.coerceIn(0, maxLen)
+                trackpadFocus = extracted.selectionEnd.coerceIn(0, maxLen)
+            }
+            trackpadFocus = (trackpadFocus + deltaSteps).coerceIn(0, maxLen)
+            if (extendSelection) {
+                ic.setSelection(trackpadAnchor.coerceIn(0, maxLen), trackpadFocus)
+            } else {
+                trackpadAnchor = trackpadFocus
+                ic.setSelection(trackpadFocus, trackpadFocus)
+            }
+        } else {
+            val keyCode = if (deltaSteps < 0) KeyEvent.KEYCODE_DPAD_LEFT else KeyEvent.KEYCODE_DPAD_RIGHT
+            val meta = if (extendSelection) KeyEvent.META_SHIFT_ON else 0
+            val now = SystemClock.uptimeMillis()
+            repeat(kotlin.math.abs(deltaSteps).coerceAtMost(8)) {
+                ic.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0, meta))
+                ic.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0, meta))
+            }
+        }
+    }
+
+    private fun handleSwipeDeletePreview(wordCount: Int) {
+        val ic = currentInputConnection ?: return
+        if (session.currentPrivacyAssessment.isRedactedSensitiveField) return
+        if (swipeDeleteAnchorEnd < 0) {
+            val extracted = ic.getExtractedText(ExtractedTextRequest(), 0) ?: return
+            val full = extracted.text?.toString() ?: return
+            val end = maxOf(extracted.selectionStart, extracted.selectionEnd).coerceIn(0, full.length)
+            swipeDeleteAnchorEnd = end
+            val starts = mutableListOf<Int>()
+            var idx = end
+            while (idx > 0 && starts.size < 24) {
+                while (idx > 0 && full[idx - 1].isWhitespace()) idx--
+                while (idx > 0 && !full[idx - 1].isWhitespace()) idx--
+                starts.add(idx)
+            }
+            swipeDeleteWordStarts = starts
+        }
+        if (swipeDeleteWordStarts.isEmpty() || swipeDeleteAnchorEnd < 0) return
+        if (wordCount <= 0) {
+            ic.setSelection(swipeDeleteAnchorEnd, swipeDeleteAnchorEnd)
+        } else {
+            val start = swipeDeleteWordStarts[(wordCount - 1).coerceAtMost(swipeDeleteWordStarts.lastIndex)]
+            ic.setSelection(start, swipeDeleteAnchorEnd)
+        }
+    }
+
+    private fun handleSwipeDeleteCommit(wordCount: Int) {
+        val ic = currentInputConnection
+        val bypass = session.currentPrivacyAssessment.isRedactedSensitiveField
+        if (ic != null && !bypass && swipeDeleteAnchorEnd >= 0 && swipeDeleteWordStarts.isNotEmpty()) {
+            if (wordCount > 0) {
+                val start = swipeDeleteWordStarts[(wordCount - 1).coerceAtMost(swipeDeleteWordStarts.lastIndex)]
+                ic.beginBatchEdit()
+                try {
+                    ic.setSelection(swipeDeleteAnchorEnd, swipeDeleteAnchorEnd)
+                    contextResolver.recordSnapshotBeforeDestructiveEdit(AndroidEditorBufferPort(ic), bypass)
+                    ic.setSelection(start, swipeDeleteAnchorEnd)
+                    ic.commitText("", 1)
+                } finally {
+                    ic.endBatchEdit()
+                }
+            } else {
+                ic.setSelection(swipeDeleteAnchorEnd, swipeDeleteAnchorEnd)
+            }
+        }
+        swipeDeleteAnchorEnd = -1
+        swipeDeleteWordStarts = emptyList()
+    }
+
+    private fun handleExplicitClipboardLearn(rawText: String, isSensitiveExtra: Boolean) {
+        val bypass = session.currentPrivacyAssessment.isRedactedSensitiveField
+        dispatchExecutor.execute {
+            val outcome = behavioralClipTrainer.submitExplicitClipForTraining(
+                rawClipText = rawText,
+                isExtraSensitiveFlagSet = isSensitiveExtra,
+                isCurrentFieldSensitive = bypass,
+                targetPackage = currentInputEditorInfo?.packageName ?: packageName
+            )
+            if (outcome.status == ClipTrainingStatus.COMMITTED_LIVE ||
+                outcome.status == ClipTrainingStatus.QUEUED_ENCRYPTED_OFFLINE
+            ) {
+                session.predictor.learnDynamicTerms(outcome.acceptedVocabularyTerms)
+                mainHandler.post { surface?.refreshDynamicStateInPlace() }
+            }
+        }
+    }
+
+    private fun launchSettingsActivity() {
+        runCatching {
+            val cls = Class.forName("org.osiris.android.app.settings.OsirisKeyboardSettingsActivity")
+            val intent = Intent(this, cls).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+        }
+    }
+
+    private fun configureEdgeToEdgeImeWindow() {
+        val win = window?.window ?: return
+        WindowCompat.setDecorFitsSystemWindows(win, false)
+        win.navigationBarColor = Color.TRANSPARENT
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            win.isNavigationBarContrastEnforced = false
+        }
+    }
+
+    private fun syncBottomSystemBarSpacer() {
+        val spacer = bottomNavSpacerView ?: return
+        val targetHeightPx = resolveBottomSystemBarInsetPx()
+        val lp = spacer.layoutParams ?: return
+        val bg = if (isFloatingModeActive()) Color.TRANSPARENT else session.activeTheme.backgroundHex
+        spacer.setBackgroundColor(bg)
+        rootImeWrapper?.setBackgroundColor(bg)
+        if (lp.height != targetHeightPx) {
+            lp.height = targetHeightPx
+            spacer.layoutParams = lp
+            rootImeWrapper?.requestLayout()
+        }
+    }
+
+    private fun resolveBottomSystemBarInsetPx(): Int {
+        val density = resources.displayMetrics.density
+        val decor = window?.window?.decorView
+        val rootInsets = decor?.let { ViewCompat.getRootWindowInsets(it) }
+
+        // Union all Android 17 navigation, gesture, tappable, and One UI system-overlay inset types
+        val insetMask = WindowInsetsCompat.Type.navigationBars() or
+            WindowInsetsCompat.Type.systemBars() or
+            WindowInsetsCompat.Type.mandatorySystemGestures() or
+            WindowInsetsCompat.Type.tappableElement() or
+            WindowInsetsCompat.Type.systemOverlays()
+
+        val reportedBottomPx = rootInsets
+            ?.getInsetsIgnoringVisibility(insetMask)
+            ?.bottom ?: 0
+
+        val navMode = runCatching {
+            Settings.Secure.getInt(contentResolver, "navigation_mode", 0)
+        }.getOrDefault(0)
+        val oneUiKeyboardBarVisible = runCatching {
+            Settings.Secure.getInt(contentResolver, "show_keyboard_button", 1) == 1
+        }.getOrDefault(true)
+
+        return ImeWindowModeController.computeBottomSystemBarReservePx(
+            isFloatingMode = isFloatingModeActive(),
+            reportedSystemBottomInsetPx = reportedBottomPx,
+            navigationMode = navMode,
+            oneUiKeyboardBarVisible = oneUiKeyboardBarVisible,
+            density = density
+        )
+    }
+
+    private fun isFloatingModeActive(): Boolean =
+        windowModeController.state.value.activeMode == ImeWindowMode.FLOATING_DRAGGABLE
+
+    private fun rebindSurfaceStructure() {
         val geom = FoldAdaptiveLayoutEngine.computeGeometry(buildFoldDisplayContext(resources.configuration))
         currentGeometry = geom
         surface?.bindOrUpdate(geom)
@@ -675,42 +1380,72 @@ class OsirisSmartKeyboardService : InputMethodService() {
         }
     }
 
-    private fun buildFoldDisplayContext(config: Configuration): FoldDisplayContext {
+    private fun buildCompositePostureSignal(config: Configuration): CompositePostureSignal {
         val dm = resources.displayMetrics
         val widthDp = config.screenWidthDp.takeIf { it > 0 } ?: (dm.widthPixels / dm.density).toInt()
         val heightDp = config.screenHeightDp.takeIf { it > 0 } ?: (dm.heightPixels / dm.density).toInt()
+        val swDp = config.smallestScreenWidthDp.takeIf { it > 0 } ?: minOf(widthDp, heightDp)
         val displayMgr = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
-        val activeDisplayId = if (android.os.Build.VERSION.SDK_INT >= 30) {
+        val activeDisplayId = if (Build.VERSION.SDK_INT >= 30) {
             runCatching { display?.displayId ?: Display.DEFAULT_DISPLAY }.getOrDefault(Display.DEFAULT_DISPLAY)
         } else {
             Display.DEFAULT_DISPLAY
         }
         val isExternal = activeDisplayId != Display.DEFAULT_DISPLAY &&
             (displayMgr?.getDisplay(activeDisplayId) != null)
-        // Detect Fold 8 tabletop/flex landscape crease heuristic (wide inner width >= 600dp with shortened height)
         val isTabletopAspect = widthDp >= 600 && heightDp in 260..510
-        return FoldDisplayContext(
-            widthDp = widthDp,
-            heightDp = heightDp,
-            densityDpi = dm.densityDpi,
-            isHalfOpenedHingeHorizontal = isTabletopAspect,
-            isLandscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE,
+        val hwKb = config.keyboard == Configuration.KEYBOARD_QWERTY &&
+            config.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO
+        val fullScreenWidthDp = (dm.widthPixels / dm.density).toInt()
+        val isBubbleOrSplit = widthDp in 180 until (fullScreenWidthDp - 48)
+        return CompositePostureSignal(
+            smallestScreenWidthDp = swDp,
+            screenWidthDp = widthDp,
+            screenHeightDp = heightDp,
+            isHalfOpened = isTabletopAspect,
             isExternalDisplay = isExternal,
-            userFloatingOverride = userFloating,
-            oneHandedDock = userOneHanded
+            hardwareKeyboardAttached = hwKb,
+            isBubbleOrMultiWindow = isBubbleOrSplit,
+            hasWindowFocus = windowModeController.state.value.hasWindowFocus
+        )
+    }
+
+    private fun buildFoldDisplayContext(config: Configuration): FoldDisplayContext {
+        val dm = resources.displayMetrics
+        val signal = buildCompositePostureSignal(config)
+        val winState = windowModeController.state.value
+        val oneHand = when (winState.activeMode) {
+            ImeWindowMode.ONE_HANDED_LEFT -> OneHandedDock.LEFT
+            ImeWindowMode.ONE_HANDED_RIGHT -> OneHandedDock.RIGHT
+            else -> OneHandedDock.NONE
+        }
+        val isFloat = winState.activeMode == ImeWindowMode.FLOATING_DRAGGABLE
+        return FoldDisplayContext(
+            widthDp = signal.screenWidthDp,
+            heightDp = signal.screenHeightDp,
+            densityDpi = dm.densityDpi,
+            isHalfOpenedHingeHorizontal = signal.isHalfOpened,
+            isLandscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE,
+            isExternalDisplay = signal.isExternalDisplay,
+            userFloatingOverride = isFloat,
+            oneHandedDock = oneHand,
+            showMicroSpine = winState.activeMode == ImeWindowMode.DOCKED_SPLIT_SPINE,
+            customSplitGutterDp = winState.splitGutterDp,
+            heightScale = winState.heightScale,
+            isBubbleOrMultiWindow = signal.isBubbleOrMultiWindow
         ).also {
             session.developerDeck.updatePosture(
-                isInnerDisplayUnfolded = widthDp >= 600,
-                screenWidthDp = widthDp,
-                isHalfOpenedTabletop = isTabletopAspect,
+                isInnerDisplayUnfolded = signal.smallestScreenWidthDp >= 600 || signal.screenWidthDp >= 600,
+                screenWidthDp = signal.screenWidthDp,
+                isHalfOpenedTabletop = signal.isHalfOpened,
                 isLandscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE,
-                isFloating = userFloating,
-                oneHandedSide = when (userOneHanded) {
+                isFloating = isFloat,
+                oneHandedSide = when (oneHand) {
                     OneHandedDock.LEFT -> "LEFT"
                     OneHandedDock.RIGHT -> "RIGHT"
                     OneHandedDock.NONE -> null
                 },
-                isExternalDisplay = isExternal
+                isExternalDisplay = signal.isExternalDisplay
             )
         }
     }
@@ -740,7 +1475,7 @@ class OsirisSmartKeyboardService : InputMethodService() {
                     val tempBuf = StringBuilder()
                     val res = session.voiceEngine.processDictationSegment(spoken, tempBuf)
                     if (res.explicitActivationConfirmed && res.transcriptText.isNotEmpty()) {
-                        session.commitLiteralToken(LiteralIdentifierGuard.sanitizeNoAutoNewline(res.transcriptText), 1)
+                        commitReviewedTextIntoHost(LiteralIdentifierGuard.sanitizeNoAutoNewline(res.transcriptText))
                     }
                 }
                 session.voiceEngine.stopVoiceSession()

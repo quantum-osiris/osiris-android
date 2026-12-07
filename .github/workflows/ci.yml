@@ -31,11 +31,19 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
-      - name: Accept Android SDK licenses
+      - name: Accept Android SDK licenses and ensure API 37 platform
         run: |
           if [ -n "${ANDROID_HOME:-}" ] && [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
             yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" >/dev/null 2>&1 || true
           fi
 
-      - name: Run JVM unit suites across modules
-        run: ./gradlew :sdk:test :dnalang-adapter:test :governance:test :evidence:test :evaluation:test :runtime-bridge:test :execution:test :keyboard:test :demo:test :app:testDebugUnitTest --no-daemon
+      - name: Run JVM unit suites and debug APK assembly across modules
+        run: ./gradlew :sdk:test :dnalang-adapter:test :governance:test :evidence:test :evaluation:test :runtime-bridge:test :execution:test :keyboard:test :demo:test :app:testDebugUnitTest assembleDebug --no-daemon
+
+      - name: Run deploy gate regression suite & generate CycloneDX SBOM
+        run: |
+          python3 -m venv /tmp/ci-venv
+          /tmp/ci-venv/bin/pip install --quiet pytest
+          /tmp/ci-venv/bin/pytest -q devops/release-gates/test_deploy_gate.py
+          /tmp/ci-venv/bin/python devops/signing/verify_provenance.py --write-sbom build/osiris-android-sbom.cdx.json

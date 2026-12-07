@@ -6,9 +6,12 @@ import android.text.SpannableStringBuilder
 import android.view.View
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.ExtractedText
+import android.view.inputmethod.ExtractedTextRequest
 import android.view.inputmethod.InputMethodManager
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import kotlin.math.roundToInt
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -16,6 +19,10 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.osiris.android.bridge.proot.ProotSandboxProbe
+import org.osiris.android.keyboard.context.AndroidEditorBufferPort
+import org.osiris.android.keyboard.context.ContextScope
+import org.osiris.android.keyboard.context.EditorContextResolver
+import org.osiris.android.keyboard.context.SovereignTextGuard
 import org.osiris.android.keyboard.decks.DeckId
 import org.osiris.android.keyboard.decks.DeckKeySpec
 import org.osiris.android.keyboard.ime.AndroidInputConnectionAdapter
@@ -24,6 +31,9 @@ import org.osiris.android.keyboard.layout.FoldAdaptiveLayoutEngine
 import org.osiris.android.keyboard.layout.FoldDisplayContext
 import org.osiris.android.keyboard.privacy.EditorFieldMetadata
 import org.osiris.android.keyboard.privacy.PrivacyInputFilter
+import org.osiris.android.keyboard.window.CompositePostureSignal
+import org.osiris.android.keyboard.window.ImeWindowMode
+import org.osiris.android.keyboard.window.ImeWindowModeController
 
 @RunWith(AndroidJUnit4::class)
 class NexusImePhysicalDeviceTest {
@@ -101,5 +111,110 @@ class NexusImePhysicalDeviceTest {
         val report = ProotSandboxProbe.diagnose()
         assertFalse(report.allowUnsandboxedFallback)
         assertTrue(report.modelAvailabilityIndependent)
+    }
+
+    @Test
+    fun v3Fold8SettingsWindowingBottomNavClearanceAndSmartContextRunOnDevice() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+        val osirisIme = imm.inputMethodList.firstOrNull {
+            it.packageName == context.packageName &&
+                it.serviceName.endsWith("OsirisSmartKeyboardService")
+        }
+        assertNotNull(osirisIme)
+        assertEquals(
+            "org.osiris.android.app.settings.OsirisKeyboardSettingsActivity",
+            osirisIme!!.settingsActivity
+        )
+
+        // Verify One UI 9 52dp bottom system-bar spacer floor & unfolded / bubble posture modes on Fold 8 metrics
+        val dm = context.resources.displayMetrics
+        val minExpectedPx = (52f * dm.density).roundToInt()
+        val dockedReservePx = ImeWindowModeController.computeBottomSystemBarReservePx(
+            isFloatingMode = false,
+            reportedSystemBottomInsetPx = 0,
+            navigationMode = 2,
+            oneUiKeyboardBarVisible = true,
+            density = dm.density
+        )
+        assertTrue("Expected >= $minExpectedPx px One UI 9 bottom spacer, got $dockedReservePx", dockedReservePx >= minExpectedPx)
+        assertEquals(
+            0,
+            ImeWindowModeController.computeBottomSystemBarReservePx(
+                isFloatingMode = true,
+                reportedSystemBottomInsetPx = dockedReservePx,
+                navigationMode = 2,
+                oneUiKeyboardBarVisible = true,
+                density = dm.density
+            )
+        )
+
+        val windowCtrl = ImeWindowModeController()
+        windowCtrl.onPostureSignalChanged(
+            CompositePostureSignal(smallestScreenWidthDp = 821, screenWidthDp = 968, screenHeightDp = 821)
+        )
+        assertEquals(ImeWindowMode.DOCKED_SPLIT, windowCtrl.state.value.activeMode)
+        assertEquals(80, windowCtrl.state.value.splitGutterDp)
+
+        // Android 17 App Bubble narrow pane (< 600dp) safely falls back to compact standard layout
+        windowCtrl.onPostureSignalChanged(
+            CompositePostureSignal(
+                smallestScreenWidthDp = 821,
+                screenWidthDp = 412,
+                screenHeightDp = 520,
+                isBubbleOrMultiWindow = true,
+                hasWindowFocus = false
+            )
+        )
+        assertEquals(ImeWindowMode.DOCKED_STANDARD, windowCtrl.state.value.activeMode)
+
+        // Smart Context Resolver + Smart Boundary Padding + Zeroized Undo on real Android BaseInputConnection
+        val targetView = View(context)
+        val editable = SpannableStringBuilder()
+        Selection.setSelection(editable, 0)
+        val realIc = object : BaseInputConnection(targetView, true) {
+            override fun getEditable(): SpannableStringBuilder = editable
+            override fun getExtractedText(request: ExtractedTextRequest?, flags: Int): ExtractedText {
+                return ExtractedText().apply {
+                    text = editable.toString()
+                    selectionStart = Selection.getSelectionStart(editable).coerceAtLeast(0)
+                    selectionEnd = Selection.getSelectionEnd(editable).coerceAtLeast(0)
+                }
+            }
+        }
+        val editorInfo = EditorInfo().apply {
+            packageName = context.packageName
+            inputType = EditorInfo.TYPE_CLASS_TEXT or EditorInfo.TYPE_TEXT_FLAG_MULTI_LINE
+        }
+        val resolver = EditorContextResolver()
+
+        // 1. Blank editor -> PROMPT_TO_DRAFT
+        assertEquals(ContextScope.PROMPT_TO_DRAFT, resolver.resolve(realIc, editorInfo).activeScope)
+
+        // 2. Single-word highlight ("You") inside multi-word draft -> FULL_FIELD default (prevents `/enhance You`)
+        editable.replace(0, editable.length, "You are testing NEXUS v3 on Samsung Galaxy Z Fold 8")
+        Selection.setSelection(editable, 0, 3)
+        val singleWordCtx = resolver.resolve(realIc, editorInfo)
+        assertEquals(ContextScope.FULL_FIELD, singleWordCtx.activeScope)
+        assertTrue(singleWordCtx.canToggleSelectionVsFull)
+
+        // 3. Smart boundary padding prevents "osiris-androidRun" concatenation & supports 1-tap Undo
+        editable.replace(0, editable.length, "osiris-android")
+        Selection.setSelection(editable, editable.length)
+        assertTrue(
+            resolver.commitReviewedPrompt(
+                ic = realIc,
+                editorInfo = editorInfo,
+                reviewedText = "Run tests",
+                appliedScope = ContextScope.PROMPT_TO_DRAFT,
+                smartBoundaryPadding = true
+            )
+        )
+        assertEquals("osiris-android Run tests", editable.toString())
+
+        val port = AndroidEditorBufferPort(realIc)
+        assertTrue(resolver.undo(port, SovereignTextGuard.evaluatePrivacy(editorInfo).bypass))
+        assertEquals("osiris-android", editable.toString())
+        resolver.zeroizeSession()
     }
 }

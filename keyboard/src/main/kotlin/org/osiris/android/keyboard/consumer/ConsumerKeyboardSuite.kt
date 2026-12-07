@@ -93,7 +93,21 @@ class OfflineLexiconPredictor(
     seedVocabulary: Map<String, Int> = DEFAULT_VOCABULARY,
     seedBigrams: Map<String, List<String>> = DEFAULT_BIGRAMS
 ) {
-    private val frequencies: Map<String, Int> = seedVocabulary
+    private val frequencies: MutableMap<String, Int> = LinkedHashMap(seedVocabulary)
+
+    @Synchronized
+    fun learnDynamicTerms(terms: List<String>, weightBoost: Int = 650) {
+        for (raw in terms) {
+            val clean = raw.trim().lowercase()
+            if (clean.length in 2..24 && clean.any { it.isLetter() }) {
+                val current = frequencies[clean] ?: weightBoost
+                frequencies[clean] = (current + 25).coerceAtMost(940)
+            }
+        }
+    }
+
+    @Synchronized
+    fun vocabularySnapshot(): Set<String> = frequencies.keys.toSet()
     private val bigrams: Map<String, List<String>> = seedBigrams
 
     fun suggest(
