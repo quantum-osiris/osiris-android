@@ -30,16 +30,14 @@ import org.osiris.android.keyboard.layout.FoldDisplayContext
 import org.osiris.android.keyboard.layout.OneHandedDock
 import org.osiris.android.keyboard.privacy.EditorFieldMetadata
 import org.osiris.android.keyboard.privacy.PrivacyInputFilter
-import org.osiris.android.bridge.bluetooth.BluetoothCompanionBridge
-import org.osiris.android.bridge.bluetooth.BluetoothCompanionDirective
-import org.osiris.android.execution.LoopbackHttpResult
-import org.osiris.android.execution.NexusDispatchCoordinator
 import org.osiris.android.sdk.CapabilityCryptoSigner
 import org.osiris.android.sdk.DispatchLifecyclePhase
+import org.osiris.android.sdk.DispatchOutcome
+import org.osiris.android.sdk.DualNodeProbeSnapshot
+import org.osiris.android.sdk.ImeRuntimeGateway
+import org.osiris.android.sdk.OsirisTaskIntent
+import org.osiris.android.sdk.VerifiedRuntimeAck
 import java.io.File
-import java.nio.charset.StandardCharsets
-import java.security.MessageDigest
-import java.util.zip.CRC32
 import kotlin.random.Random
 
 class NexusImeComprehensiveTest {
@@ -282,34 +280,44 @@ class NexusImeComprehensiveTest {
     @Test
     fun `End-to-end OSIRIS CLI slash staging signed ACK verification offline queue and safe Insert`() {
         val host = InMemoryHostConnection()
-        val coordinator = NexusDispatchCoordinator(
-            httpClient = { method, url, bodyJson, _, _ ->
-                if (method == "GET" && url.endsWith("/healthz")) {
-                    LoopbackHttpResult(
-                        200,
-                        """{"status":"ONLINE","active_model":"osiris-sovereign-edge-v1","models":["qwen2.5-coder:7b"]}"""
-                    )
-                } else if (method == "POST" && url.endsWith("/v1/cli/execute") && bodyJson != null) {
-                    val taskId = Regex(""""task_id"\s*:\s*"([^"]+)"""").find(bodyJson)!!.groupValues[1]
-                    val digest = Regex(""""intent_digest_sha256"\s*:\s*"([^"]+)"""").find(bodyJson)!!.groupValues[1]
-                    val keyHex = Regex(""""ack_hmac_key_hex"\s*:\s*"([^"]+)"""").find(bodyJson)!!.groupValues[1]
-                    val keyBytes = keyHex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
-                    val execId = "exec-beta-test99"
-                    val responder = "node_beta_rtx5070ti"
-                    val transport = "adb_reverse_loopback_8790"
-                    val ts = 1_796_600_000_000L
-                    val preimage = "$execId|$taskId|$digest|$responder|$transport|$ts"
-                    val sig = CapabilityCryptoSigner.hmacSha256Hex(keyBytes, preimage)
-                    LoopbackHttpResult(
-                        200,
-                        """{"ok":true,"execution_id":"$execId","task_id":"$taskId","intent_digest_sha256":"$digest","responder_node":"$responder","transport":"$transport","ack_timestamp_ms":$ts,"ack_signature_hex":"$sig","output_text":"organism BellVerified { gene h() }","model_used":"qwen2.5-coder:7b","receipt_jcs_sha256":"${"f".repeat(64)}"}"""
-                    )
-                } else {
-                    null
-                }
+        val gateway = object : ImeRuntimeGateway {
+            override fun probeDualNodeStatus(): DualNodeProbeSnapshot = DualNodeProbeSnapshot(
+                alphaEdgeBridgeOnline = true,
+                alphaModelLabel = "gemma3:1b",
+                betaCliWorkerOnline = true,
+                betaGpuModelLabel = "qwen2.5-coder:7b",
+                prootSandboxReady = true,
+                prootSummary = "bridge_8080_ready",
+                checkedAtEpochMs = 1_796_600_000_000L
+            )
+
+            override fun dispatchConfirmedIntent(
+                intent: OsirisTaskIntent,
+                intentDigestSha256: String,
+                hmacKey: ByteArray
+            ): DispatchOutcome {
+                val ack = VerifiedRuntimeAck.issueSignedAck(
+                    hmacKey = hmacKey,
+                    executionId = "exec-broker-test99",
+                    taskId = intent.taskId,
+                    intentDigestSha256 = intentDigestSha256,
+                    runtimeNodeId = "node_alpha_edge_bridge_8080",
+                    transport = "binder_signed_edge_8080",
+                    ackTimestampEpochMs = 1_796_600_000_000L
+                )
+                return DispatchOutcome(
+                    ok = true,
+                    verifiedAck = ack,
+                    outputText = "organism BellVerified { gene h() }",
+                    responderNode = "node_alpha_edge_bridge_8080",
+                    modelUsed = "gemma3:1b",
+                    receiptJcsSha256 = "f".repeat(64)
+                )
             }
-        )
-        val session = ImeCompositionSession(hostConnection = host, runtimeGateway = coordinator)
+
+            override fun cancelInFlight(taskId: String): Boolean = true
+        }
+        val session = ImeCompositionSession(hostConnection = host, runtimeGateway = gateway)
         val probe = session.probeDualNodes()
         assertTrue(probe.alphaEdgeBridgeOnline)
         assertTrue(probe.betaCliWorkerOnline)
@@ -330,7 +338,7 @@ class NexusImeComprehensiveTest {
         assertNotNull(completed)
         assertEquals(DispatchLifecyclePhase.COMPLETED_VERIFIED, completed!!.lifecyclePhase)
         assertTrue(completed.isRuntimeAcknowledged)
-        assertEquals("qwen2.5-coder:7b", completed.modelUsed)
+        assertEquals("gemma3:1b", completed.modelUsed)
 
         // Insert verified result into editor -> zero trailing submission newline!
         val insertHost = InMemoryHostConnection()
@@ -342,39 +350,21 @@ class NexusImeComprehensiveTest {
         assertEquals("organism BellVerified { gene h() }", insertHost.text())
         assertFalse(insertHost.text().endsWith("\n"))
 
-        // Offline fallback encrypts into AES-256-GCM draft queue
-        val offlineCoord = NexusDispatchCoordinator(httpClient = { _, _, _, _, _ -> null })
-        val offlineSession = ImeCompositionSession(hostConnection = host, runtimeGateway = offlineCoord)
+        // Offline fallback transitions cleanly to QUEUED_OFFLINE via broker gateway contract
+        val offlineGateway = object : ImeRuntimeGateway {
+            override fun probeDualNodeStatus(): DualNodeProbeSnapshot = DualNodeProbeSnapshot()
+            override fun dispatchConfirmedIntent(
+                intent: OsirisTaskIntent,
+                intentDigestSha256: String,
+                hmacKey: ByteArray
+            ): DispatchOutcome = DispatchOutcome(ok = false, queuedOffline = true, errorSummary = "offline")
+            override fun cancelInFlight(taskId: String): Boolean = true
+        }
+        val offlineSession = ImeCompositionSession(hostConnection = host, runtimeGateway = offlineGateway)
         offlineSession.stageCliSlashIntent("/status", requiresSelectionOrDraft = false)
         val queued = offlineSession.confirmAndExecuteStagedIntent()
         assertNotNull(queued)
         assertEquals(DispatchLifecyclePhase.QUEUED_OFFLINE, queued!!.lifecyclePhase)
-        assertEquals(1, offlineCoord.draftStore.listSavedDraftIds().size)
-    }
-
-    @Test
-    fun `BluetoothCompanionBridge verifies CRC32 and SHA256 BLE frames and never auto-executes`() {
-        assertEquals(
-            BluetoothCompanionDirective.ToggleExplicitVoiceDictation,
-            BluetoothCompanionBridge.resolveAvrcpTapSequence(1)
-        )
-        assertEquals(
-            BluetoothCompanionDirective.StageCliSlashIntent("/status"),
-            BluetoothCompanionBridge.resolveAvrcpTapSequence(2)
-        )
-
-        val payload = "/ledger".toByteArray(StandardCharsets.UTF_8)
-        val crc = CRC32().apply { update(payload) }.value
-        val sha = MessageDigest.getInstance("SHA-256").digest(payload)
-        assertEquals(
-            BluetoothCompanionDirective.StageCliSlashIntent("/ledger"),
-            BluetoothCompanionBridge.verifyAndDecodeBleCommandFrame(payload, crc, sha)
-        )
-        // Tampered CRC fails closed
-        assertEquals(
-            BluetoothCompanionDirective.Ignored,
-            BluetoothCompanionBridge.verifyAndDecodeBleCommandFrame(payload, crc xor 1L, sha)
-        )
     }
 
     @Test

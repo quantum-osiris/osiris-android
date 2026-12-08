@@ -52,10 +52,10 @@ enum class ExecutionSubstrate(
         readTimeoutMs = 1_800_000   // 1800.0s Node Beta workstation horizon
     ),
     NODE_ALPHA_FOLD8(
-        id = "node_alpha_arm64_fold8",
-        endpointUrl = "http://127.0.0.1:11434/api/generate",
-        probePort = 11434,
-        readTimeoutMs = 300_000     // 300.0s Node Alpha ARM64 thermal horizon
+        id = "node_alpha_edge_bridge_8080",
+        endpointUrl = "http://127.0.0.1:8080/v1/chat/completions",
+        probePort = 8080,
+        readTimeoutMs = 300_000     // 300.0s Node Alpha ARM64 thermal horizon via signed Edge Bridge :8080
     ),
     ALPHA_EDGE_BRIDGE_8080(
         id = "node_alpha_edge_bridge_8080",

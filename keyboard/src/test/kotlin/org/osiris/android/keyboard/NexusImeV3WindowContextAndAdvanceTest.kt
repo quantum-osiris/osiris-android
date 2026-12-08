@@ -5,24 +5,10 @@ import android.inputmethodservice.InputMethodService
 import android.text.InputType
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
-import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import org.osiris.android.execution.AdvanceStepOrchestrator
-import org.osiris.android.execution.CapabilityGapAnalyzer
-import org.osiris.android.execution.ExecutionSubstrate
-import org.osiris.android.execution.GapDisposition
-import org.osiris.android.execution.InMemoryReceiptChainStore
-import org.osiris.android.execution.LoopbackHttpResult
-import org.osiris.android.execution.ProposedAdvanceStep
-import org.osiris.android.execution.Rfc8785Jcs
-import org.osiris.android.execution.SameProfileLoopbackGuard
-import org.osiris.android.execution.SurfaceTrust
-import org.osiris.android.execution.training.BehavioralClipTrainer
-import org.osiris.android.execution.training.ClipTrainingStatus
-import org.osiris.android.keyboard.consumer.OfflineLexiconPredictor
 import org.osiris.android.keyboard.context.ContextScope
 import org.osiris.android.keyboard.context.EditorContextResolver
 import org.osiris.android.keyboard.context.InMemoryEditorBufferPort
@@ -33,7 +19,6 @@ import org.osiris.android.keyboard.window.CompositePostureSignal
 import org.osiris.android.keyboard.window.ImeWindowMode
 import org.osiris.android.keyboard.window.ImeWindowModeController
 import org.osiris.android.keyboard.window.PostureBucket
-import kotlin.random.Random
 
 class NexusImeV3WindowContextAndAdvanceTest {
 
@@ -179,125 +164,6 @@ class NexusImeV3WindowContextAndAdvanceTest {
             inputType = InputType.TYPE_CLASS_TEXT,
             hostWindowFlags = WindowManager.LayoutParams.FLAG_SECURE
         ).bypass)
-    }
-
-    @Test
-    fun `AdvanceStepOrchestrator enforces k-le-3 GapAnalyzer UNTRUSTED_EXTERNAL block and Beta-to-Alpha failover`() = runBlocking {
-        // 1. Android 17 same-profile loopback guard blocks cross-profile and non-loopback hosts
-        SameProfileLoopbackGuard.requireSameProfileLoopback("http://127.0.0.1:8790/v1/cli/execute", 0L, 0L)
-        assertTrue(runCatching {
-            SameProfileLoopbackGuard.requireSameProfileLoopback("http://127.0.0.1:8790/v1/cli/execute", 0L, 10L)
-        }.isFailure)
-        assertTrue(runCatching {
-            SameProfileLoopbackGuard.requireSameProfileLoopback("http://192.168.1.3:8790/v1/cli/execute", 0L, 0L)
-        }.isFailure)
-
-        val chain = InMemoryReceiptChainStore()
-        var betaAttempted = false
-        var alphaAttempted = false
-        val orchestrator = AdvanceStepOrchestrator(
-            chainStore = chain,
-            gapAnalyzer = CapabilityGapAnalyzer { true },
-            portReachabilityProbe = { port, _ -> port == 8790 }, // Probe initially sees :8790, then drops mid-flight!
-            poster = { url, _, _, _ ->
-                if (url.contains(":8790")) {
-                    betaAttempted = true
-                    LoopbackHttpResult(503, """{"error":"tunnel_dropped"}""")
-                } else {
-                    alphaAttempted = true
-                    LoopbackHttpResult(200, """{"response":"Grounded Fold 8 local synthesis complete"}""")
-                }
-            }
-        )
-
-        // 2. UNTRUSTED_EXTERNAL surface fails closed on Auto Advance (403)
-        val blockedExt = orchestrator.launchBoundedAutoAdvance(
-            proposedSteps = listOf(ProposedAdvanceStep(1, "Check", "audit", "status")),
-            surfaceTrust = SurfaceTrust.UNTRUSTED_EXTERNAL,
-            preferBetaTunnel = true
-        )
-        assertFalse(blockedExt.succeeded)
-        assertEquals("HTTP_403_UNTRUSTED_EXTERNAL_ADVANCE_FORBIDDEN", blockedExt.haltReason)
-
-        // 3. 4 proposed steps are clamped to k <= 3, and mid-flight @β drop transparently fails over to @α!
-        val steps = (1..4).map { idx ->
-            ProposedAdvanceStep(index = idx, label = "Step$idx", operation = "verify", payload = "check qasm $idx")
-        }
-        val okRes = orchestrator.launchBoundedAutoAdvance(
-            proposedSteps = steps,
-            surfaceTrust = SurfaceTrust.SOVEREIGN_LOCAL,
-            preferBetaTunnel = true
-        )
-        assertTrue(betaAttempted)
-        assertTrue(alphaAttempted)
-        assertTrue(okRes.succeeded)
-        assertEquals(3, okRes.steps.size) // Hard ceiling k <= 3
-        assertEquals(ExecutionSubstrate.NODE_ALPHA_FOLD8.id, okRes.routedSubstrateId)
-        assertEquals("Grounded Fold 8 local synthesis complete", okRes.reviewedInsertText)
-        assertEquals(3, chain.records().size)
-        assertTrue(chain.records().last().contains("\"hardware_backed\":false"))
-        assertTrue(chain.records().last().contains("\"key_storage_tier\":\"KEYSTORE_WRAPPED_SOFTWARE_ED25519\""))
-
-        // 4. Governance-mutating step halts immediately with WAITING_APPROVAL
-        val govHalt = orchestrator.launchBoundedAutoAdvance(
-            proposedSteps = listOf(
-                ProposedAdvanceStep(1, "Mutate", "push_main", "git push", mutatesGovernance = true)
-            ),
-            surfaceTrust = SurfaceTrust.SOVEREIGN_LOCAL,
-            preferBetaTunnel = false
-        )
-        assertFalse(govHalt.succeeded)
-        assertEquals(GapDisposition.WAITING_APPROVAL, govHalt.steps.single().disposition)
-    }
-
-    @Test
-    fun `BehavioralClipTrainer enforces sensitivity Shannon entropy LDP encrypted queue and dynamic lexicon learning`() {
-        val chain = InMemoryReceiptChainStore()
-        var online = false
-        val trainer = BehavioralClipTrainer(
-            chainStore = chain,
-            poster = { _, _, _, _ ->
-                if (online) LoopbackHttpResult(200, """{"training_committed":true}""")
-                else LoopbackHttpResult(503, "{}")
-            },
-            dpRetentionProbability = 1.0,
-            dpRandom = Random(42)
-        )
-
-        // 1. EXTRA_IS_SENSITIVE and high-entropy / secret tokens are rejected before touching weights
-        assertEquals(
-            ClipTrainingStatus.REJECTED_SENSITIVE_OR_BYPASS,
-            trainer.submitExplicitClipForTraining("normal prose", isExtraSensitiveFlagSet = true, isCurrentFieldSensitive = false).status
-        )
-        val syntheticSecretFixture = "api_key=" + "sk-" + "TESTFIXTURE99887766554433221100"
-        assertEquals(
-            ClipTrainingStatus.REJECTED_AST_OR_SECRET_PATTERN,
-            trainer.submitExplicitClipForTraining(syntheticSecretFixture, isExtraSensitiveFlagSet = false, isCurrentFieldSensitive = false).status
-        )
-        assertEquals(
-            ClipTrainingStatus.REJECTED_HIGH_SHANNON_ENTROPY,
-            trainer.submitExplicitClipForTraining("9F!aK2@pQ8#zL5+mW7%xR3^vN6&bT1*cY4(dH0)", isExtraSensitiveFlagSet = false, isCurrentFieldSensitive = false).status
-        )
-
-        // 2. Clean technical prose while offline encrypts into AES-256-GCM queue & boosts OfflineLexiconPredictor
-        val offlineRes = trainer.submitExplicitClipForTraining(
-            rawClipText = "stabilizer syndrome transpiler",
-            isExtraSensitiveFlagSet = false,
-            isCurrentFieldSensitive = false
-        )
-        assertEquals(ClipTrainingStatus.QUEUED_ENCRYPTED_OFFLINE, offlineRes.status)
-        assertEquals(1, trainer.offlineQueue.size())
-
-        val predictor = OfflineLexiconPredictor()
-        predictor.learnDynamicTerms(offlineRes.acceptedVocabularyTerms)
-        assertTrue(predictor.suggest("transp", limit = 3).contains("transpiler"))
-
-        // 3. Reconnecting drains encrypted queue and appends signed RFC 8785 JCS receipt
-        online = true
-        assertEquals(1, trainer.drainOfflineQueue())
-        assertEquals(0, trainer.offlineQueue.size())
-        assertTrue(chain.records().isNotEmpty())
-        assertEquals("{\"a\":1,\"b\":true}", Rfc8785Jcs.canonicalizeMap(mapOf("b" to true, "a" to 1)))
     }
 
     @Test

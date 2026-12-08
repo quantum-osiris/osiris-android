@@ -125,7 +125,7 @@ def generate_cyclonedx_sbom(repo_root: Path, apk_sha256: str | None) -> dict:
         "type": "application",
         "group": "org.osiris.android",
         "name": "osiris-nexus-ime",
-        "version": "3.0.0-nexus",
+        "version": "3.1.0-nexus",
     }
     if apk_sha256:
         metadata_comp["hashes"] = [{"alg": "SHA-256", "content": apk_sha256}]

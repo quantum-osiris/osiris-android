@@ -1,8 +1,8 @@
 package org.osiris.android.keyboard.ui
 
-import org.osiris.android.execution.GapDisposition
 import org.osiris.android.keyboard.context.ContextScope
 import org.osiris.android.keyboard.context.EnhancePreset
+import org.osiris.android.sdk.BrokerGapDisposition
 
 enum class RibbonMorphState {
     TYPING_DEFAULT,
@@ -15,7 +15,7 @@ enum class RibbonMorphState {
 data class AdvanceStepPill(
     val index: Int,
     val label: String,
-    val disposition: GapDisposition,
+    val disposition: BrokerGapDisposition,
     val completed: Boolean
 )
 
@@ -27,8 +27,12 @@ data class MorphPreviewState(
     val draftInstruction: String = "",
     val previewText: String = "",
     val sys024Clean: Boolean = true,
+    val droppedClaims: List<String> = emptyList(),
+    val provenanceBadge: String = "",
+    val receiptSha256Short: String = "",
     val actionFingerprintShort: String = "",
     val routedSubstrateBadge: String = "",
+    val warningBanner: String? = null,
     val advanceSteps: List<AdvanceStepPill> = emptyList(),
     val remainingSeconds: Int = 120,
     val statusHint: String = ""
