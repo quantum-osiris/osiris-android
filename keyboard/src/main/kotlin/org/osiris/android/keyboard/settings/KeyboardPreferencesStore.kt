@@ -48,7 +48,11 @@ data class KeyboardPreferencesSnapshot(
     val showNumberRow: Boolean = true,
     val smartBoundaryPadding: Boolean = true,
     val doubleSpacePeriod: Boolean = true,
+    val repeatSplitCenterKeys: Boolean = true,
     val explicitClipTrainingEnabled: Boolean = false,
+    val betaPinnedPubkeyEd25519B64: String = "",
+    val allowUnpinnedBetaPerRequest: Boolean = false,
+    val allowQalCloudPerRequest: Boolean = false,
     val coverDefaultMode: ImeWindowMode = ImeWindowMode.DOCKED_STANDARD,
     val unfoldedDefaultMode: ImeWindowMode = ImeWindowMode.DOCKED_SPLIT,
     val tabletopDefaultMode: ImeWindowMode = ImeWindowMode.TABLETOP_HALF_OPENED
@@ -95,7 +99,11 @@ object KeyboardPreferencesStore {
                             showNumberRow = sp.getBoolean("show_number_row", true),
                             smartBoundaryPadding = sp.getBoolean("smart_boundary_padding", true),
                             doubleSpacePeriod = sp.getBoolean("double_space_period", true),
+                            repeatSplitCenterKeys = sp.getBoolean("repeat_split_center_keys", true),
                             explicitClipTrainingEnabled = sp.getBoolean("explicit_clip_training", false),
+                            betaPinnedPubkeyEd25519B64 = sp.getString("beta_pinned_pubkey_ed25519_b64", "") ?: "",
+                            allowUnpinnedBetaPerRequest = false,
+                            allowQalCloudPerRequest = false,
                             coverDefaultMode = runCatching {
                                 ImeWindowMode.valueOf(sp.getString("cover_mode", ImeWindowMode.DOCKED_STANDARD.name)!!)
                             }.getOrDefault(ImeWindowMode.DOCKED_STANDARD),
@@ -153,7 +161,9 @@ object KeyboardPreferencesStore {
                 .putBoolean("show_number_row", snap.showNumberRow)
                 .putBoolean("smart_boundary_padding", snap.smartBoundaryPadding)
                 .putBoolean("double_space_period", snap.doubleSpacePeriod)
+                .putBoolean("repeat_split_center_keys", snap.repeatSplitCenterKeys)
                 .putBoolean("explicit_clip_training", snap.explicitClipTrainingEnabled)
+                .putString("beta_pinned_pubkey_ed25519_b64", snap.betaPinnedPubkeyEd25519B64)
                 .putString("cover_mode", snap.coverDefaultMode.name)
                 .putString("unfolded_mode", snap.unfoldedDefaultMode.name)
                 .putString("tabletop_mode", snap.tabletopDefaultMode.name)

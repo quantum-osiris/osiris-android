@@ -28,12 +28,12 @@ import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
-import org.osiris.android.execution.GapDisposition
 import org.osiris.android.keyboard.consumer.AccessibilityKeyDescriber
 import org.osiris.android.keyboard.consumer.KeyCenter
 import org.osiris.android.keyboard.consumer.KeyboardLocaleSubtype
 import org.osiris.android.keyboard.consumer.KeyboardThemeId
 import org.osiris.android.keyboard.consumer.SpacebarTrackpadController
+import org.osiris.android.keyboard.consumer.SplitRowPartitioner
 import org.osiris.android.keyboard.consumer.TouchPoint
 import org.osiris.android.keyboard.context.ContextScope
 import org.osiris.android.keyboard.context.EnhancePreset
@@ -44,14 +44,21 @@ import org.osiris.android.keyboard.decks.EngineeringDeckCatalog
 import org.osiris.android.keyboard.decks.LiteralIdentifierGuard
 import org.osiris.android.keyboard.decks.ModifierKind
 import org.osiris.android.keyboard.ime.ImeCompositionSession
+import org.osiris.android.keyboard.layers.ClaimsLensSys024
+import org.osiris.android.keyboard.layers.DnaLangContextEscaper
+import org.osiris.android.keyboard.layers.FailClosedQasm3Linter
+import org.osiris.android.keyboard.layers.HostEscapeContext
+import org.osiris.android.keyboard.layers.TermReplCommandPalette
 import org.osiris.android.keyboard.layout.KeyboardGeometrySpec
 import org.osiris.android.keyboard.settings.KeyboardPreferencesSnapshot
 import org.osiris.android.keyboard.settings.OperatingMode
 import org.osiris.android.keyboard.settings.SubstrateRouteMode
 import org.osiris.android.keyboard.window.ImeWindowMode
 import org.osiris.android.keyboard.window.ImeWindowUiState
+import org.osiris.android.sdk.BrokerGapDisposition
 import org.osiris.android.sdk.DispatchLifecyclePhase
 import org.osiris.android.sdk.ExecutionAdapterType
+import org.osiris.android.sdk.RouteHealthSnapshot
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
@@ -226,8 +233,12 @@ class NexusKeyboardSurface(
     private val onConfirmDispatchAsync: () -> Unit,
     private val onProbeDualNodesAsync: () -> Unit,
     private val onCancelDispatchAsync: () -> Unit,
+    private val getRouteHealthSnapshot: () -> RouteHealthSnapshot = { RouteHealthSnapshot() },
+    private val onRunBellSelfTestAsync: () -> Unit = {},
     private val getEditorImeOptions: () -> Int
 ) : FrameLayout(context) {
+
+    private var activeCodeEscapeContext: HostEscapeContext? = null
 
     private val uiHandler = Handler(Looper.getMainLooper())
     private val trackpadController = SpacebarTrackpadController(dpPerCursorStep = 12f)
@@ -694,7 +705,24 @@ class NexusKeyboardSurface(
             centerRibbonStrip.addView(host)
         }
 
-        // 2. Offline Trie + Quantum/Systems Lexicon Predictions
+        // 2. ABC Offline SYS-024 Claims Lens warning chip while typing outreach/prose
+        val liveDraft = session.getCurrentText()
+        if (session.activeDeck == DeckId.CONSUMER && liveDraft.isNotBlank()) {
+            val claimsScan = ClaimsLensSys024.scanLiveDraft(liveDraft)
+            val lensText = claimsScan.ribbonSummaryOrNull()
+            if (lensText != null) {
+                val warnChip = createPillChip(lensText, theme, dp(30), bold = true).apply {
+                    setTextColor(0xFFF5B041.toInt())
+                    setOnClickListener { v ->
+                        hapticTap(v)
+                        onOpenAutoEnhance()
+                    }
+                }
+                centerRibbonStrip.addView(warnChip)
+            }
+        }
+
+        // 3. Offline Apache-2.0 AOSP + OSIRIS Lexicon Predictions
         for (word in session.currentPredictions(3)) {
             val chip = createPillChip(word, theme, dp(32)).apply {
                 setOnClickListener { v ->
@@ -864,20 +892,44 @@ class NexusKeyboardSurface(
             box.addView(promptRow)
         } else {
             val statusLine = when {
-                preview.isStreaming -> "Synthesizing grounded draft (${preview.routedSubstrateBadge.ifEmpty { "loopback" }})…"
+                preview.isStreaming -> "Synthesizing grounded draft (${preview.routedSubstrateBadge.ifEmpty { "broker" }})…"
                 preview.previewText.isNotBlank() -> preview.previewText
                 preview.statusHint.isNotBlank() -> preview.statusHint
                 else -> "Tap a preset above to preview reviewed text (never auto-submits)"
             }
-            val prefix = if (preview.sys024Clean) "✓ " else "⚠ SYS-024 scrubbed: "
+            val prefix = when {
+                preview.isStreaming -> "⏳ "
+                preview.previewText.isBlank() -> "⚠ "
+                preview.sys024Clean -> "✓ "
+                else -> "⚠ Grounded (${preview.droppedClaims.size} claim(s) dropped): "
+            }
             box.addView(TextView(context).apply {
                 text = "$prefix$statusLine"
-                maxLines = 1
+                maxLines = 2
                 ellipsize = TextUtils.TruncateAt.END
-                setTextColor(if (preview.sys024Clean) theme.primaryTextHex else 0xFFF5B041.toInt())
+                setTextColor(
+                    if (preview.sys024Clean && preview.previewText.isNotBlank()) theme.primaryTextHex else 0xFFF5B041.toInt()
+                )
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 setPadding(dp(4), dp(3), dp(4), 0)
             })
+            val metaParts = mutableListOf<String>()
+            if (preview.provenanceBadge.isNotBlank()) metaParts += preview.provenanceBadge
+            if (preview.receiptSha256Short.isNotBlank()) metaParts += "rcpt:${preview.receiptSha256Short}"
+            if (preview.droppedClaims.isNotEmpty()) {
+                metaParts += "dropped: ${preview.droppedClaims.first().take(48)}"
+            }
+            preview.warningBanner?.takeIf { it.isNotBlank() }?.let { metaParts += it }
+            if (metaParts.isNotEmpty()) {
+                box.addView(TextView(context).apply {
+                    text = metaParts.joinToString(" · ")
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    setTextColor(theme.secondaryTextHex)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                    setPadding(dp(4), dp(1), dp(4), 0)
+                })
+            }
         }
         return box
     }
@@ -908,7 +960,7 @@ class NexusKeyboardSurface(
             stepStrip.addView(createPillChip("1/3 CapabilityGapAnalyzer…", theme, dp(26)))
         }
         for (step in preview.advanceSteps.take(3)) {
-            val ok = step.disposition == GapDisposition.READY
+            val ok = step.disposition == BrokerGapDisposition.READY
             val label = if (ok) "${step.index}/3 ${step.label} ✓" else "${step.index}/3 ${step.disposition.name}"
             stepStrip.addView(createPillChip(label, theme, dp(26), bold = ok, accentFill = false).apply {
                 setTextColor(if (ok) theme.accentKeyHex else 0xFFF5B041.toInt())
@@ -924,7 +976,7 @@ class NexusKeyboardSurface(
         stepScroll.addView(stepStrip)
         row.addView(stepScroll)
 
-        val halted = preview.advanceSteps.any { it.disposition != GapDisposition.READY }
+        val halted = preview.advanceSteps.any { it.disposition != BrokerGapDisposition.READY }
         if (!halted && preview.previewText.isNotBlank() && !preview.isStreaming) {
             row.addView(createPillChip("Stage ↵", theme, dp(28), bold = true, accentFill = true).apply {
                 setOnClickListener { v -> hapticTap(v); onCommitReviewedResult(preview.previewText) }
@@ -1377,13 +1429,29 @@ class NexusKeyboardSurface(
                 setPadding(dp(24), 0, dp(24), 0)
             }
         }
-        val splitMid = (chars.size + 1) / 2
         val rowHeightPx = dp(geom.keyRowHeightDp)
-
-        for ((idx, ch) in chars.withIndex()) {
-            if (isSplit && idx == splitMid) {
-                rowLayout.addView(buildSplitCenterGapOrMicroSpine(rowIndex, rowHeightPx, showMicroSpine, splitGutterDp, theme))
+        val repeatCenter = isSplit && getPreferences().repeatSplitCenterKeys
+        val sequenceToRender: List<String?> = if (isSplit) {
+            val (leftHalf, rightHalf) = SplitRowPartitioner.partition(
+                chars = chars,
+                isAlphaRow = isAlphaRow,
+                repeatCenterKeys = repeatCenter
+            )
+            buildList {
+                addAll(leftHalf)
+                add(null) // null marker denotes the split thumb canyon / micro-spine
+                addAll(rightHalf)
             }
+        } else {
+            chars
+        }
+
+        for (tokenOrNull in sequenceToRender) {
+            if (tokenOrNull == null) {
+                rowLayout.addView(buildSplitCenterGapOrMicroSpine(rowIndex, rowHeightPx, showMicroSpine, splitGutterDp, theme))
+                continue
+            }
+            val ch = tokenOrNull
             val displayChar = if (isAlphaRow && (session.isShiftLatched || session.isCapsLock)) ch.uppercase() else ch
             val altHint = altLookup(ch)
             val keyView = TextView(context).apply {
@@ -1525,7 +1593,140 @@ class NexusKeyboardSurface(
         return container
     }
 
+    private fun buildLayerSovereignAccessoryStrip(parent: LinearLayout, theme: KeyboardThemeId) {
+        val privacyBypass = session.currentPrivacyAssessment.isRedactedSensitiveField
+        val scroll = HorizontalScrollView(context).apply { isHorizontalScrollBarEnabled = false }
+        val strip = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4), dp(2), dp(4), dp(2))
+        }
+        val health = getRouteHealthSnapshot()
+
+        when (session.activeDeck) {
+            DeckId.TERMINAL -> {
+                for (cmd in TermReplCommandPalette.COMMANDS) {
+                    strip.addView(createPillChip(cmd.chipLabel, theme, dp(28), bold = true).apply {
+                        typeface = Typeface.MONOSPACE
+                        contentDescription = cmd.summary
+                        setOnClickListener { v ->
+                            hapticTap(v)
+                            session.commitLiteralToken(cmd.literalInsert, 1)
+                            refreshDynamicStateInPlace()
+                        }
+                    })
+                }
+                strip.addView(createPillChip("Hide Termux Extra-Keys", theme, dp(28)).apply {
+                    setOnClickListener { v ->
+                        hapticTap(v)
+                        session.commitLiteralToken(TermReplCommandPalette.TERMUX_EXTRA_KEYS_HINT, 1)
+                        refreshDynamicStateInPlace()
+                    }
+                })
+            }
+
+            DeckId.PROGRAMMING -> {
+                val inferred = activeCodeEscapeContext ?: DnaLangContextEscaper.inferContext(
+                    textBeforeCursor = session.getCurrentText(),
+                    hostPackageName = session.activeFieldMetadata.hostPackageName
+                )
+                val formatted = DnaLangContextEscaper.formatForHost(inferred)
+                strip.addView(createPillChip("Insert ${inferred.shortLabel}: $formatted", theme, dp(28), bold = true, accentFill = true).apply {
+                    typeface = Typeface.MONOSPACE
+                    setOnClickListener { v ->
+                        hapticTap(v)
+                        session.commitLiteralToken(formatted, 1)
+                        refreshDynamicStateInPlace()
+                    }
+                })
+                for (ctx in HostEscapeContext.entries) {
+                    val active = ctx == inferred
+                    strip.addView(createPillChip(ctx.shortLabel, theme, dp(26), bold = active).apply {
+                        setOnClickListener { v ->
+                            hapticTap(v)
+                            activeCodeEscapeContext = ctx
+                            onRequestStructureRebuild()
+                        }
+                    })
+                }
+            }
+
+            DeckId.QUANTUM -> {
+                val qasmText = session.getCurrentText()
+                if (!privacyBypass && qasmText.isNotBlank()) {
+                    val report = FailClosedQasm3Linter.lint(qasmText)
+                    strip.addView(createPillChip(report.summaryBadge(), theme, dp(28), bold = true).apply {
+                        setTextColor(if (report.ok) theme.accentKeyHex else 0xFFF5B041.toInt())
+                    })
+                }
+                strip.addView(createPillChip("⚛ Bell Self-Test (seed=42)", theme, dp(28), bold = true, accentFill = true).apply {
+                    setOnClickListener { v ->
+                        hapticTap(v)
+                        onRunBellSelfTestAsync()
+                    }
+                })
+            }
+
+            DeckId.AGENT -> {
+                val bridgeBadge = if (health.edgeBridgeOnline) {
+                    "Bridge:8080 (${health.edgeBridgeModel})"
+                } else {
+                    "Bridge:8080 (offline)"
+                }
+                val betaBadge = if (health.betaVerifiedOnline) {
+                    "Beta:8790 (VERIFIED ${health.betaModels.firstOrNull().orEmpty()})"
+                } else {
+                    "Beta:8790 (${health.betaStatusReason})"
+                }
+                strip.addView(createPillChip("AICore: ${health.aiCoreStatus}", theme, dp(26)))
+                strip.addView(createPillChip(bridgeBadge, theme, dp(26), bold = health.edgeBridgeModelLoaded))
+                strip.addView(createPillChip(betaBadge, theme, dp(26), bold = health.betaVerifiedOnline))
+                strip.addView(createPillChip("Advance: read-only (/status /ledger /diff /sync)", theme, dp(26)))
+            }
+
+            DeckId.DEVOPS -> {
+                val liveSummary = buildString {
+                    append("Bridge /readyz: rows=${health.edgeBridgeLedgerRows}")
+                    if (health.edgeBridgeHeadHash.isNotBlank()) {
+                        append(" head=${health.edgeBridgeHeadHash.take(8)}")
+                    }
+                    append(" model=${health.edgeBridgeModel}")
+                    if (health.lastAnsweringModel != "none") {
+                        append(" · last=${health.lastAnsweringModel}")
+                    }
+                }
+                strip.addView(createPillChip(liveSummary, theme, dp(28)))
+                if (health.lastReceiptChainTipSha256.isNotBlank()) {
+                    val tipShort = health.lastReceiptChainTipSha256.take(10)
+                    strip.addView(createPillChip("⛓ Copy Rcpt $tipShort", theme, dp(28), bold = true, accentFill = true).apply {
+                        setOnClickListener { v ->
+                            hapticTap(v)
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.setPrimaryClip(
+                                android.content.ClipData.newPlainText("OSIRIS Receipt SHA-256", health.lastReceiptChainTipSha256)
+                            )
+                            showEphemeralKeyPreview("Copied receipt $tipShort")
+                        }
+                    })
+                }
+                for (fp in session.clipboardBuffer.listSecretFingerprints()) {
+                    strip.addView(createPillChip("🔑 ${fp.displayBadge()}", theme, dp(26)).apply {
+                        setTextColor(0xFFF5B041.toInt())
+                    })
+                }
+            }
+
+            else -> return
+        }
+
+        if (strip.childCount > 0) {
+            scroll.addView(strip)
+            parent.addView(scroll)
+        }
+    }
+
     private fun buildEngineeringGrid(parent: LinearLayout, geom: KeyboardGeometrySpec, theme: KeyboardThemeId) {
+        buildLayerSovereignAccessoryStrip(parent, theme)
         val rows = EngineeringDeckCatalog.rowsForDeck(session.activeDeck)
         val rowHeightPx = dp(geom.keyRowHeightDp)
         for (rowSpecs in rows) {

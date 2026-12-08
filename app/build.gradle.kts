@@ -11,8 +11,8 @@ android {
         applicationId = "org.osiris.android"
         minSdk = 33
         targetSdk = 37
-        versionCode = 3
-        versionName = "3.0.0-nexus"
+        versionCode = 4
+        versionName = "3.1.0-nexus"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

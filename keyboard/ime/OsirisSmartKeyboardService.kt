@@ -37,18 +37,11 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
-import org.osiris.android.execution.AdvanceStepOrchestrator
-import org.osiris.android.execution.FileBackedReceiptChainStore
-import org.osiris.android.execution.HonestWrappedSoftwareEd25519Signer
-import org.osiris.android.execution.NexusDispatchCoordinator
-import org.osiris.android.execution.ProposedAdvanceStep
-import org.osiris.android.execution.SurfaceTrust
-import org.osiris.android.execution.training.BehavioralClipTrainer
-import org.osiris.android.execution.training.ClipTrainingStatus
 import org.osiris.android.governance.AstFirewallSys025
 import org.osiris.android.governance.CapabilityGovernanceEngine
 import org.osiris.android.governance.ClaimsFirewallSys024
 import org.osiris.android.governance.ProvenanceClass
+import org.osiris.android.keyboard.broker.KeyboardBrokerBinderClient
 import org.osiris.android.keyboard.consumer.GlideGestureDecoder
 import org.osiris.android.keyboard.consumer.KeyCenter
 import org.osiris.android.keyboard.consumer.KeyboardLocaleSubtype
@@ -89,11 +82,14 @@ import org.osiris.android.keyboard.voice.VoiceCompositionEngine
 import org.osiris.android.keyboard.window.CompositePostureSignal
 import org.osiris.android.keyboard.window.ImeWindowMode
 import org.osiris.android.keyboard.window.ImeWindowModeController
+import org.osiris.android.sdk.BrokerAdvanceStepSpec
+import org.osiris.android.sdk.BrokerEnhanceRequest
+import org.osiris.android.sdk.BrokerSurfaceTrust
 import org.osiris.android.sdk.DispatchLifecyclePhase
 import org.osiris.android.sdk.DualNodeProbeSnapshot
 import org.osiris.android.sdk.ExecutionAdapterType
 import org.osiris.android.sdk.ImeRuntimeGateway
-import java.io.File
+import org.osiris.android.sdk.RouteHealthSnapshot
 import java.security.SecureRandom
 import java.util.concurrent.Executors
 
@@ -600,8 +596,7 @@ class OsirisSmartKeyboardService : InputMethodService() {
         Thread(r, "osiris-nexus-ime-dispatch").apply { isDaemon = true }
     }
 
-    private lateinit var advanceOrchestrator: AdvanceStepOrchestrator
-    private lateinit var behavioralClipTrainer: BehavioralClipTrainer
+    private val brokerClient = KeyboardBrokerBinderClient()
 
     private var rootImeWrapper: LinearLayout? = null
     private var bottomNavSpacerView: View? = null
@@ -632,14 +627,9 @@ class OsirisSmartKeyboardService : InputMethodService() {
             splitGutterDp = prefs.splitGutterDp
         )
 
-        val storageCtx = createDeviceProtectedStorageContext() ?: applicationContext
-        val chainStore = FileBackedReceiptChainStore(File(storageCtx.filesDir, "osiris_ime_receipts.jsonl"))
-        val wrappedSigner = HonestWrappedSoftwareEd25519Signer()
-        advanceOrchestrator = AdvanceStepOrchestrator(chainStore = chainStore, signer = wrappedSigner)
-        behavioralClipTrainer = BehavioralClipTrainer(chainStore = chainStore, signer = wrappedSigner)
-
+        brokerClient.bind(applicationContext)
         session.bindHostConnection(AndroidInputConnectionAdapter { currentInputConnection })
-        session.runtimeGateway = NexusDispatchCoordinator(governanceEngine = session.governanceEngine)
+        session.runtimeGateway = brokerClient
         EdgeMemoryAndProfilingGuard.probeProfilingManagerService(applicationContext)
 
         serviceScope.launch {
@@ -767,6 +757,8 @@ class OsirisSmartKeyboardService : InputMethodService() {
                 session.cancelStagedOrRunningIntent()
                 surface?.refreshDynamicStateInPlace()
             },
+            getRouteHealthSnapshot = { brokerClient.latestRouteHealth },
+            onRunBellSelfTestAsync = { triggerBellSelfTestAsync() },
             getEditorImeOptions = { currentInputEditorInfo?.imeOptions ?: 0 }
         )
         keyboardView.bindOrUpdate(geom)
@@ -980,6 +972,7 @@ class OsirisSmartKeyboardService : InputMethodService() {
         activeAiJob?.cancel()
         stopVoiceDictation()
         contextResolver.zeroizeSession()
+        brokerClient.unbind(applicationContext)
         serviceScope.cancel()
         dispatchExecutor.shutdownNow()
         super.onDestroy()
@@ -1060,29 +1053,41 @@ class OsirisSmartKeyboardService : InputMethodService() {
         surface?.refreshDynamicStateInPlace()
 
         activeAiJob = serviceScope.launch {
-            val preferBeta = prefs.substrateRouteMode != SubstrateRouteMode.ALPHA_LOCAL
+            val preferBeta = prefs.substrateRouteMode == SubstrateRouteMode.BETA_5070TI ||
+                (prefs.substrateRouteMode == SubstrateRouteMode.AUTO_FAILOVER && prefs.betaPinnedPubkeyEd25519B64.isNotBlank())
             val forceAlpha = prefs.substrateRouteMode == SubstrateRouteMode.ALPHA_LOCAL
-            val res = advanceOrchestrator.dispatchEnhance(
-                rawDraftOrPrompt = targetDraft,
-                instructionPrompt = instruction,
-                scopeWireId = scope.name.lowercase(),
-                presetWireId = preset.wireId,
-                preferBetaTunnel = preferBeta,
-                forceAlphaOnly = forceAlpha,
-                targetPackage = currentInputEditorInfo?.packageName ?: packageName,
-                cursorSelection = scope.name
+            val res = brokerClient.enhance(
+                BrokerEnhanceRequest(
+                    rawDraftOrPrompt = targetDraft,
+                    instructionPrompt = instruction,
+                    scopeWireId = scope.name.lowercase(),
+                    presetWireId = preset.wireId,
+                    preferBetaTunnel = preferBeta,
+                    forceAlphaOnly = forceAlpha,
+                    allowUnpinnedBetaPerRequest = prefs.allowUnpinnedBetaPerRequest,
+                    allowQalCloudPerRequest = prefs.allowQalCloudPerRequest,
+                    isForegroundActivity = false,
+                    targetPackage = currentInputEditorInfo?.packageName ?: packageName,
+                    cursorSelection = scope.name,
+                    isRedactedSensitiveField = session.currentPrivacyAssessment.isRedactedSensitiveField
+                )
             )
             val audit = SovereignTextGuard.auditAndSanitize(
                 res.reviewedInsertText,
                 checkAstPrimitives = preset == EnhancePreset.CODE_QASM_DNA
             )
+            val combinedClean = res.droppedClaims.isEmpty() && audit.violations.none { it.startsWith("SYS-024") }
             morphPreviewState = morphPreviewState.copy(
                 isStreaming = false,
-                previewText = audit.sanitizedText,
-                sys024Clean = audit.violations.none { it.startsWith("SYS-024") },
+                previewText = if (res.succeeded) audit.sanitizedText else "",
+                sys024Clean = combinedClean,
+                droppedClaims = res.droppedClaims,
+                provenanceBadge = res.provenanceBadge(),
+                receiptSha256Short = res.receiptSha256.take(10),
                 actionFingerprintShort = res.actionFingerprint.take(10),
-                routedSubstrateBadge = res.routedSubstrateId,
-                statusHint = res.haltReason ?: ""
+                routedSubstrateBadge = res.substrateLabel,
+                warningBanner = res.warningBanner,
+                statusHint = res.nonEmptyStatusOrOutput()
             )
             surface?.refreshDynamicStateInPlace()
         }
@@ -1097,20 +1102,28 @@ class OsirisSmartKeyboardService : InputMethodService() {
 
         val resolved = contextResolver.resolve(currentInputConnection, currentInputEditorInfo)
         if (resolved.privacy.bypass) return
-        val seedText = resolved.targetPayload().ifBlank { session.getCurrentText() }.ifBlank { "/status" }
+        val rawCandidate = resolved.targetPayload().ifBlank { session.getCurrentText() }.trim()
+        val readOnlyVerb = if (rawCandidate.startsWith("/") &&
+            org.osiris.android.sdk.AutoAdvancePolicyGuard.isReadOnlyVerbAllowed(rawCandidate)
+        ) {
+            rawCandidate.split(Regex("\\s+"), limit = 2).first().lowercase()
+        } else {
+            "/status"
+        }
 
+        // NEXUS Invariant 7: Auto Advance stays restricted to read-only worker verbs (/status, /ledger, /diff, /sync)
         val boundedSteps = listOf(
-            ProposedAdvanceStep(
+            BrokerAdvanceStepSpec(
                 index = 1,
-                label = "SYS-024/025 Gate",
-                operation = "preflight_audit",
-                payload = seedText
+                label = "Node Status",
+                verb = readOnlyVerb,
+                payload = readOnlyVerb
             ),
-            ProposedAdvanceStep(
+            BrokerAdvanceStepSpec(
                 index = 2,
-                label = "Synthesize",
-                operation = "grounded_synthesis",
-                payload = seedText
+                label = "Ledger Chain",
+                verb = "/ledger",
+                payload = "/ledger"
             )
         )
 
@@ -1124,14 +1137,15 @@ class OsirisSmartKeyboardService : InputMethodService() {
         updateMorphState(RibbonMorphState.AUTO_ADVANCE_INLINE)
 
         activeAiJob = serviceScope.launch {
-            val preferBeta = prefs.substrateRouteMode != SubstrateRouteMode.ALPHA_LOCAL
+            val preferBeta = prefs.substrateRouteMode == SubstrateRouteMode.BETA_5070TI &&
+                prefs.betaPinnedPubkeyEd25519B64.isNotBlank()
             val pills = mutableListOf<AdvanceStepPill>()
-            val res = advanceOrchestrator.launchBoundedAutoAdvance(
+            val res = brokerClient.runBoundedAutoAdvance(
                 proposedSteps = boundedSteps,
-                surfaceTrust = SurfaceTrust.SOVEREIGN_LOCAL,
+                surfaceTrust = BrokerSurfaceTrust.SOVEREIGN_LOCAL,
                 preferBetaTunnel = preferBeta,
+                allowUnpinnedBetaPerRequest = prefs.allowUnpinnedBetaPerRequest,
                 targetPackage = currentInputEditorInfo?.packageName ?: packageName,
-                cursorSelection = "AUTO_ADVANCE",
                 onStepProgress = { outcome, remSec ->
                     mainHandler.post {
                         pills.removeAll { it.index == outcome.index }
@@ -1157,6 +1171,7 @@ class OsirisSmartKeyboardService : InputMethodService() {
                 isStreaming = false,
                 previewText = audit.sanitizedText,
                 sys024Clean = audit.violations.none { it.startsWith("SYS-024") },
+                receiptSha256Short = res.receiptSha256.take(10),
                 actionFingerprintShort = res.actionFingerprint.take(10),
                 statusHint = res.haltReason ?: ""
             )
@@ -1271,19 +1286,37 @@ class OsirisSmartKeyboardService : InputMethodService() {
 
     private fun handleExplicitClipboardLearn(rawText: String, isSensitiveExtra: Boolean) {
         val bypass = session.currentPrivacyAssessment.isRedactedSensitiveField
+        val consent = KeyboardPreferencesStore.state.value.explicitClipTrainingEnabled
+        if (!consent || bypass || isSensitiveExtra) return
         dispatchExecutor.execute {
-            val outcome = behavioralClipTrainer.submitExplicitClipForTraining(
+            val outcome = brokerClient.submitExplicitClipForLearning(
                 rawClipText = rawText,
                 isExtraSensitiveFlagSet = isSensitiveExtra,
                 isCurrentFieldSensitive = bypass,
+                consentGranted = consent,
                 targetPackage = currentInputEditorInfo?.packageName ?: packageName
             )
-            if (outcome.status == ClipTrainingStatus.COMMITTED_LIVE ||
-                outcome.status == ClipTrainingStatus.QUEUED_ENCRYPTED_OFFLINE
-            ) {
-                session.predictor.learnDynamicTerms(outcome.acceptedVocabularyTerms)
+            if (outcome.accepted && outcome.acceptedVocabularyTerms.isNotEmpty()) {
+                session.predictor.learnDynamicTerms(outcome.acceptedVocabularyTerms, consentGranted = consent)
                 mainHandler.post { surface?.refreshDynamicStateInPlace() }
             }
+        }
+    }
+
+    private fun triggerBellSelfTestAsync() {
+        if (session.currentPrivacyAssessment.isRedactedSensitiveField) return
+        serviceScope.launch {
+            val bell = brokerClient.runBellParitySelfTest()
+            morphPreviewState = MorphPreviewState(
+                isStreaming = false,
+                activeScope = ContextScope.SELECTED_SPAN,
+                previewText = if (bell.ok) bell.formatSummaryChip() else "",
+                sys024Clean = true,
+                provenanceBadge = "Bridge:8080 · Sys021BellParity · ${bell.executionClass.name}",
+                receiptSha256Short = bell.receiptSha256.take(10),
+                statusHint = bell.formatSummaryChip()
+            )
+            updateMorphState(RibbonMorphState.AUTO_ENHANCE_INLINE)
         }
     }
 
@@ -1362,9 +1395,10 @@ class OsirisSmartKeyboardService : InputMethodService() {
     }
 
     private fun triggerDualNodeProbeAsync() {
-        dispatchExecutor.execute {
+        serviceScope.launch {
+            runCatching { brokerClient.probeRouteHealth(forceBetaChallenge = false) }
             runCatching { session.probeDualNodes() }
-            mainHandler.post { surface?.refreshDynamicStateInPlace() }
+            surface?.refreshDynamicStateInPlace()
         }
     }
 
