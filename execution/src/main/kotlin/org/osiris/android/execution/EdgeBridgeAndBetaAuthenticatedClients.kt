@@ -628,7 +628,8 @@ class EdgeBridgeSignedClient(
 class BetaB10ChallengeClient(
     private val transport: BrokerLoopbackHttpTransport = DefaultBrokerLoopbackHttpTransport,
     private val baseUrl: String = "http://127.0.0.1:8790",
-    private val random: SecureRandom = SecureRandom()
+    private val random: SecureRandom = SecureRandom(),
+    private val requestSigner: BetaClientRequestSigner? = null
 ) {
     companion object {
         const val HEALTH_DOMAIN = "OSIRIS-BETA-HEALTH-V1"
@@ -781,10 +782,12 @@ class BetaB10ChallengeClient(
             put("preferred_model", "qwen2.5-coder:7b")
         }.toString().toByteArray(StandardCharsets.UTF_8)
 
+        val enhanceUrl = "$baseUrl/v1/enhance"
         val resp = transport.request(
             method = "POST",
-            url = "$baseUrl/v1/enhance",
-            headers = mapOf("Content-Type" to "application/json; charset=utf-8"),
+            url = enhanceUrl,
+            headers = mapOf("Content-Type" to "application/json; charset=utf-8") +
+                requestSigner?.headersFor("POST", enhanceUrl, reqBytes).orEmpty(),
             bodyBytes = reqBytes,
             connectTimeoutMs = 1_000,
             readTimeoutMs = 30_000

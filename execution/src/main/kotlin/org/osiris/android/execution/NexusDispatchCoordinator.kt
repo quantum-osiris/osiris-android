@@ -46,7 +46,8 @@ fun interface LoopbackHttpClient {
         url: String,
         bodyJson: String?,
         connectTimeoutMs: Int,
-        readTimeoutMs: Int
+        readTimeoutMs: Int,
+        headers: Map<String, String>
     ): LoopbackHttpResult?
 }
 
@@ -56,7 +57,8 @@ object DefaultLoopbackHttpClient : LoopbackHttpClient {
         url: String,
         bodyJson: String?,
         connectTimeoutMs: Int,
-        readTimeoutMs: Int
+        readTimeoutMs: Int,
+        headers: Map<String, String>
     ): LoopbackHttpResult? {
         require(url.startsWith("http://127.0.0.1:") || url.startsWith("http://localhost:")) {
             "SYS-025 violation: LoopbackHttpClient refuses non-loopback endpoint '$url'"
@@ -71,6 +73,7 @@ object DefaultLoopbackHttpClient : LoopbackHttpClient {
                     doOutput = true
                     setRequestProperty("Content-Type", "application/json; charset=utf-8")
                 }
+                for ((k, v) in headers) setRequestProperty(k, v)
             }
             if (bodyJson != null) {
                 OutputStreamWriter(conn.outputStream, StandardCharsets.UTF_8).use { writer ->
@@ -101,7 +104,8 @@ class NexusDispatchCoordinator(
     private val httpClient: LoopbackHttpClient = DefaultLoopbackHttpClient,
     private val alphaBridgeBaseUrl: String = "http://127.0.0.1:8080",
     private val betaCliWorkerBaseUrl: String = "http://127.0.0.1:8790",
-    private val betaOllamaBaseUrl: String = "http://127.0.0.1:11435"
+    private val betaOllamaBaseUrl: String = "http://127.0.0.1:11435",
+    private val betaRequestSigner: BetaClientRequestSigner? = null
 ) : ImeRuntimeGateway {
 
     private val json = Json { ignoreUnknownKeys = true }
@@ -112,7 +116,7 @@ class NexusDispatchCoordinator(
         val now = System.currentTimeMillis()
         var alphaOnline = false
         var alphaModel = "offline"
-        httpClient.request("GET", "$alphaBridgeBaseUrl/healthz", null, 600, 800)?.let { res ->
+        httpClient.request("GET", "$alphaBridgeBaseUrl/healthz", null, 600, 800, emptyMap())?.let { res ->
             if (res.statusCode == 200) {
                 runCatching {
                     val obj = json.parseToJsonElement(res.body).jsonObject
@@ -124,7 +128,7 @@ class NexusDispatchCoordinator(
 
         var betaOnline = false
         var betaModel = "offline"
-        httpClient.request("GET", "$betaCliWorkerBaseUrl/healthz", null, 700, 900)?.let { res ->
+        httpClient.request("GET", "$betaCliWorkerBaseUrl/healthz", null, 700, 900, emptyMap())?.let { res ->
             if (res.statusCode == 200) {
                 runCatching {
                     val obj = json.parseToJsonElement(res.body).jsonObject
@@ -135,7 +139,7 @@ class NexusDispatchCoordinator(
             }
         }
         if (!betaOnline) {
-            httpClient.request("GET", "$betaOllamaBaseUrl/api/tags", null, 600, 800)?.let { res ->
+            httpClient.request("GET", "$betaOllamaBaseUrl/api/tags", null, 600, 800, emptyMap())?.let { res ->
                 if (res.statusCode == 200) {
                     runCatching {
                         val obj = json.parseToJsonElement(res.body).jsonObject
@@ -212,12 +216,16 @@ class NexusDispatchCoordinator(
             put("ack_hmac_key_hex", hmacKey.joinToString("") { "%02x".format(it) })
         }.toString()
 
+        val executeUrl = "$betaCliWorkerBaseUrl/v1/cli/execute"
         val workerRes = httpClient.request(
             method = "POST",
-            url = "$betaCliWorkerBaseUrl/v1/cli/execute",
+            url = executeUrl,
             bodyJson = reqBody,
             connectTimeoutMs = 1_500,
-            readTimeoutMs = 45_000
+            readTimeoutMs = 45_000,
+            headers = betaRequestSigner
+                ?.headersFor("POST", executeUrl, reqBody.toByteArray(StandardCharsets.UTF_8))
+                .orEmpty()
         )
 
         if (cancelledTasks.contains(intent.taskId)) {
@@ -267,8 +275,22 @@ class NexusDispatchCoordinator(
             }
         }
 
+        // The worker answered and refused this client, so the tunnel is up: say so instead of "Tunnels offline".
+        if (workerRes != null && (workerRes.statusCode == 401 || workerRes.statusCode == 403)) {
+            val reason = runCatching {
+                json.parseToJsonElement(workerRes.body).jsonObject["error"]?.jsonPrimitive?.content
+            }.getOrNull() ?: "HTTP_${workerRes.statusCode}"
+            draftStore.saveOfflineDraft(intent)
+            return DispatchOutcome(
+                ok = false,
+                queuedOffline = true,
+                errorSummary = "Node Beta refused this phone's key ($reason) — intent encrypted in AES-256-GCM queue " +
+                    "(${intent.taskId})"
+            )
+        }
+
         // Secondary on-device fallback: Alpha Edge Bridge `/healthz` + `/readyz` deterministic local probe
-        val alphaHealth = httpClient.request("GET", "$alphaBridgeBaseUrl/healthz", null, 800, 1_500)
+        val alphaHealth = httpClient.request("GET", "$alphaBridgeBaseUrl/healthz", null, 800, 1_500, emptyMap())
         if (alphaHealth != null && alphaHealth.statusCode == 200 &&
             (intent.promptBody.trim().equals("/status", ignoreCase = true) ||
                 intent.adapterTarget == ExecutionAdapterType.LOCAL_TERMUX)
