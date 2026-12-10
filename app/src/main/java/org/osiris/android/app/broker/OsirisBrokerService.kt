@@ -10,11 +10,15 @@ import android.os.Parcel
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.encodeToString
 import org.osiris.android.execution.BetaB10ChallengeClient
+import org.osiris.android.execution.BetaClientRequestSigner
 import org.osiris.android.execution.BrokerEd25519Crypto
 import org.osiris.android.execution.EdgeBridgeSignedClient
 import org.osiris.android.execution.FileBackedReceiptChainStore
 import org.osiris.android.execution.HonestWrappedSoftwareEd25519Signer
+import org.osiris.android.execution.NexusDispatchCoordinator
 import org.osiris.android.execution.OsirisBrokerEngine
+import org.osiris.android.execution.SignedBetaLoopbackPoster
+import org.osiris.android.execution.training.BehavioralClipTrainer
 import org.osiris.android.keyboard.broker.BrokerBinderProtocol
 import org.osiris.android.keyboard.broker.LocalBrokerBinder
 import org.osiris.android.keyboard.broker.ParcelAdvanceEnvelope
@@ -51,12 +55,19 @@ object OsirisBrokerRuntime {
             )
             val signer = HonestWrappedSoftwareEd25519Signer()
             val edgeClient = EdgeBridgeSignedClient(clientKeyPair = clientKeyPair)
-            val betaClient = BetaB10ChallengeClient()
+            val betaRequestSigner = BetaClientRequestSigner(clientKeyPair)
+            val betaClient = BetaB10ChallengeClient(requestSigner = betaRequestSigner)
             val engine = OsirisBrokerEngine(
                 edgeBridgeClient = edgeClient,
                 betaClient = betaClient,
                 chainStore = chainStore,
                 signer = signer,
+                clipTrainer = BehavioralClipTrainer(
+                    chainStore = chainStore,
+                    signer = signer,
+                    poster = SignedBetaLoopbackPoster(betaRequestSigner)
+                ),
+                legacyCliCoordinator = NexusDispatchCoordinator(betaRequestSigner = betaRequestSigner),
                 pinnedBetaPubkeyProvider = {
                     KeyboardPreferencesStore.state.value.betaPinnedPubkeyEd25519B64
                 }

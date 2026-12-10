@@ -369,6 +369,15 @@ object DefaultFixedLengthLoopbackPoster : FixedLengthLoopbackPoster {
         payloadBytes: ByteArray,
         connectTimeoutMs: Int,
         readTimeoutMs: Int
+    ): LoopbackHttpResult =
+        postJsonWithHeaders(endpointUrl, payloadBytes, connectTimeoutMs, readTimeoutMs, emptyMap())
+
+    fun postJsonWithHeaders(
+        endpointUrl: String,
+        payloadBytes: ByteArray,
+        connectTimeoutMs: Int,
+        readTimeoutMs: Int,
+        headers: Map<String, String>
     ): LoopbackHttpResult {
         SameProfileLoopbackGuard.requireSameProfileLoopback(endpointUrl)
         val conn = (URL(endpointUrl).openConnection() as HttpURLConnection).apply {
@@ -379,6 +388,7 @@ object DefaultFixedLengthLoopbackPoster : FixedLengthLoopbackPoster {
             useCaches = false
             setRequestProperty("Content-Type", "application/json; charset=utf-8")
             setRequestProperty("Accept", "application/json")
+            for ((k, v) in headers) setRequestProperty(k, v)
             setFixedLengthStreamingMode(payloadBytes.size)
         }
         return try {
