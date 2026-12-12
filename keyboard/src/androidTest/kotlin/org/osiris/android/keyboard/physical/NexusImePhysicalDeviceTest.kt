@@ -1,4 +1,4 @@
-package org.osiris.android.app.ime
+package org.osiris.android.keyboard.physical
 
 import android.content.Context
 import android.text.Selection
@@ -18,7 +18,6 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
-import org.osiris.android.bridge.proot.ProotSandboxProbe
 import org.osiris.android.keyboard.context.AndroidEditorBufferPort
 import org.osiris.android.keyboard.context.ContextScope
 import org.osiris.android.keyboard.context.EditorContextResolver
@@ -107,10 +106,17 @@ class NexusImePhysicalDeviceTest {
         assertTrue(geom.containerWidthDp > 0)
         assertTrue(geom.keyRowHeightDp in 36..60)
 
-        // ProotSandboxProbe executes independently of model state and never allows unsandboxed fallback
-        val report = ProotSandboxProbe.diagnose()
-        assertFalse(report.allowUnsandboxedFallback)
-        assertTrue(report.modelAvailabilityIndependent)
+        // The standalone keyboard package must not carry the app process-bridge surface.
+        // Assembled at runtime so this test class never embeds the descriptor it forbids.
+        val forbidden = listOf("org", "osiris", "android", "bridge", "proot")
+            .joinToString(".") + "." + "ProotSandboxProbe"
+        val leaked = try {
+            Class.forName(forbidden)
+            true
+        } catch (e: ClassNotFoundException) {
+            false
+        }
+        assertFalse("keyboard APK must not ship process-bridge classes", leaked)
     }
 
     @Test
@@ -123,7 +129,7 @@ class NexusImePhysicalDeviceTest {
         }
         assertNotNull(osirisIme)
         assertEquals(
-            "org.osiris.android.app.settings.OsirisKeyboardSettingsActivity",
+            "org.osiris.android.keyboard.ime.KeyboardSettingsBridgeActivity",
             osirisIme!!.settingsActivity
         )
 

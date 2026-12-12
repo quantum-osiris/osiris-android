@@ -38,7 +38,8 @@ class LocalExecutionAdapter(
     private val governanceEngine: CapabilityGovernanceEngine,
     private val evaluatorEngine: IndependentEvaluatorEngine = IndependentEvaluatorEngine(),
     private val evidenceLedger: DynamicEvidenceLedger = DynamicEvidenceLedger(),
-    private val prootDispatcher: ProotCommandDispatcher = ProotCommandDispatcher()
+    private val prootDispatcher: ProotCommandDispatcher = ProotCommandDispatcher(),
+    private val processRunner: LocalProcessRunner = ProcessBuilderLocalProcessRunner
 ) {
 
     fun executeLocalTask(
@@ -107,14 +108,49 @@ class LocalExecutionAdapter(
         )
         val merkleRoot = evidenceLedger.computeMerkleRoot()
 
-        val replLines = listOf(
-            "osiris::}{> /status",
-            "[${profile.nodeRole}] Governed local contract harness (horizon=${profile.temporalHorizonSeconds}s, sandbox=${sandboxDiag.status})",
-            "osiris::}{> /dna \"${intent.title}\"",
-            "[DNA] L0 AST Firewall PASSED. H8 digest=${dnaValidation.genomeDigestSha256}",
-            "osiris::}{> /ledger",
-            "[LEDGER] Events=3 MerkleRoot=$merkleRoot Integrity=${evidenceLedger.verifyLedgerIntegrity()}"
+        // 4. Execute the sanitized argv for real. The transcript below is the process output,
+        //    not a script: a binary that is absent, denied or times out is recorded as such.
+        val argv = listOf(sanitizedCmd.executable) + sanitizedCmd.arguments
+        val horizonMs = (profile.temporalHorizonSeconds * 1000.0).toLong()
+        val runResult = processRunner.run(
+            argv = argv,
+            workingDirectory = workingDirectory,
+            timeoutMs = horizonMs,
+            environment = mapOf(
+                "PATH" to "/usr/bin:/bin:/usr/local/bin",
+                "HOME" to workingDirectory,
+                "PYTHONDONTWRITEBYTECODE" to "1",
+                "PYTHONHASHSEED" to "0",
+                "OSIRIS_HOME" to workingDirectory
+            )
         )
+
+        evidenceLedger.appendEvent(
+            executionId = executionId,
+            eventType = "LOCAL_PROCESS_EXECUTED",
+            payload = "argv=${argv.joinToString(" ")}|started=${runResult.started}" +
+                "|exit=${runResult.exitCode}|timed_out=${runResult.timedOut}|duration_ms=${runResult.durationMs}",
+            timestampEpochMs = nowEpochMs + 30L
+        )
+
+        if (!runResult.started) {
+            throw org.osiris.android.sdk.OsirisContractException(
+                org.osiris.android.sdk.OsirisErrorCode.ERR_EXECUTION_TIMEOUT,
+                "Governed local process could not start (${runResult.errorDetail ?: "unknown"}); " +
+                    "no effect was applied"
+            )
+        }
+
+        val replLines = buildList {
+            add("osiris::}{> /status")
+            add("[${profile.nodeRole}] horizon=${profile.temporalHorizonSeconds}s sandbox=${sandboxDiag.status} merkle=$merkleRoot")
+            add("osiris::}{> !${argv.joinToString(" ")}")
+            runResult.stdout.lineSequence().forEach { add(it) }
+            runResult.stderr.lineSequence().filter { it.isNotBlank() }.forEach { add("[stderr] $it") }
+            if (runResult.timedOut) add("[timeout] wall-clock deadline ${horizonMs}ms exceeded")
+            add("osiris::}{> /exit")
+            add("[exit] code=${runResult.exitCode} duration_ms=${runResult.durationMs}")
+        }
 
         val evaluationReport = evaluatorEngine.evaluateExecution(
             executionId = executionId,
@@ -124,9 +160,16 @@ class LocalExecutionAdapter(
                     TestResult(
                         testId = "AT-HYB-02",
                         suiteName = "Suite E: Hybrid Execution",
-                        status = EvaluationOutcome.TESTED_PASS,
-                        durationMs = 30L,
-                        summary = "Local execution completed via ${sanitizedCmd.executable} with MerkleRoot=$merkleRoot"
+                        status = when {
+                            runResult.timedOut -> EvaluationOutcome.INCONCLUSIVE
+                            runResult.exitCode == 0 -> EvaluationOutcome.TESTED_PASS
+                            else -> EvaluationOutcome.TESTED_FAIL
+                        },
+                        durationMs = runResult.durationMs,
+                        summary = "Governed local process '${sanitizedCmd.executable}' exited " +
+                            "${runResult.exitCode}" +
+                            (runResult.errorDetail?.let { " ($it)" } ?: "") +
+                            " with MerkleRoot=$merkleRoot"
                     )
                 )
             }

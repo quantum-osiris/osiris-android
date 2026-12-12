@@ -39,6 +39,7 @@ include(
     ":runtime-bridge",
     ":execution",
     ":keyboard",
+    ":ime-contract",
     ":app",
     ":demo"
 )

@@ -61,7 +61,7 @@ dependencies {
   implementation(project(":evaluation"))
   implementation(project(":runtime-bridge"))
   implementation(project(":execution"))
-  implementation(project(":keyboard"))
+  implementation(project(":ime-contract"))
 
   val composeBom = platform(libs.androidx.compose.bom)
   implementation(composeBom)

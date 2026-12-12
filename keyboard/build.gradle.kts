@@ -1,14 +1,29 @@
 plugins {
-    alias(libs.plugins.android.library)
+    alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.serialization)
 }
 
+/**
+ * Standalone OSIRIS NEXUS IME package.
+ *
+ * This module is deliberately a separate APK from `:app` so the keyboard can ship with **no
+ * `android.permission.INTERNET`**. Android grants permissions per package, so a keyboard merged
+ * into the main app would inherit the app's network access regardless of what its code does.
+ *
+ * It depends only on the network-free `:ime-contract` surface. Do not add a dependency on a
+ * module that declares INTERNET.
+ */
 android {
     namespace = "org.osiris.android.keyboard"
     compileSdk = 37
 
     defaultConfig {
+        applicationId = "org.osiris.android.keyboard"
         minSdk = 33
+        targetSdk = 37
+        versionCode = 1
+        versionName = "3.0.0-nexus"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     testOptions {
@@ -27,6 +42,9 @@ android {
         getByName("test") {
             kotlin.srcDirs("src/test/kotlin")
         }
+        getByName("androidTest") {
+            kotlin.srcDirs("src/androidTest/kotlin")
+        }
     }
 }
 
@@ -35,11 +53,14 @@ kotlin {
 }
 
 dependencies {
-    api(project(":sdk"))
-    api(project(":dnalang-adapter"))
-    api(project(":governance"))
+    implementation(project(":sdk"))
+    implementation(project(":dnalang-adapter"))
+    implementation(project(":governance"))
+    implementation(project(":ime-contract"))
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.autofill)
     implementation(libs.kotlinx.coroutines.core)
     testImplementation(libs.junit)
+    androidTestImplementation(libs.androidx.test.ext.junit)
+    androidTestImplementation(libs.androidx.test.runner)
 }

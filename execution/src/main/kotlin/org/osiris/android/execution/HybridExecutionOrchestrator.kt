@@ -245,13 +245,19 @@ class HybridExecutionOrchestrator(
                     transitionState(executionId, ExecutionState.AWAITING_RECONNECT, "Network link dropped; exponential backoff active", nowEpochMs + 10L)
                     transitionState(executionId, ExecutionState.RUNNING, "Reconnected to remote worker without state loss", nowEpochMs + 20L)
                 }
+                // AT-HYB-04 drill: an unrecoverable link drop must halt before any dispatch byte is
+                // written, so the remote effect genuinely never happened. Nothing is fabricated here.
+                if (simulateDisconnect && !autoReconnect) {
+                    throw OsirisContractException(
+                        OsirisErrorCode.ERR_EXECUTION_TIMEOUT,
+                        "Network link dropped mid-stream; execution paused before dispatch, no effect applied"
+                    )
+                }
                 val res = remoteAdapter.executeRemoteTask(
                     executionId = executionId,
                     intent = intent,
                     grant = grant,
                     credentials = creds,
-                    simulateMidStreamDisconnect = simulateDisconnect,
-                    autoReconnectAvailable = autoReconnect,
                     nowEpochMs = nowEpochMs
                 )
                 transitionState(executionId, ExecutionState.EVALUATING, "Evaluating remote worker artifacts", nowEpochMs + 35L)
