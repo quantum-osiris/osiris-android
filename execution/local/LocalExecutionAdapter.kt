@@ -1,6 +1,7 @@
 package org.osiris.android.execution.local
 
 import org.osiris.android.bridge.proot.ProotCommandDispatcher
+import org.osiris.android.bridge.proot.ProotSandboxProbe
 import org.osiris.android.bridge.termux.DualSubstrateHardwareDetector
 import org.osiris.android.bridge.termux.HardwareNodeRole
 import org.osiris.android.dnalang.DnaLangL0Validator
@@ -76,7 +77,7 @@ class LocalExecutionAdapter(
         """.trimIndent()
         val dnaValidation = DnaLangL0Validator.validateDnaSource(
             dnaContent = dnaSource,
-            observedCoherence = 0.0310,
+            observedCoherence = 0.0,
             substitutionInvariantVerified = true
         )
         val h8Vector = Z3braIntentLock.vectorizeIntentToH8(intent.promptBody)
@@ -85,19 +86,20 @@ class LocalExecutionAdapter(
         val profile = DualSubstrateHardwareDetector.detectProfile(
             overrideArch = if (intent.adapterTarget == ExecutionAdapterType.LOCAL_TERMUX) "aarch64" else "x86_64"
         )
-        val igniteEv = evidenceLedger.appendEvent(
+        val sandboxDiag = ProotSandboxProbe.diagnose()
+        evidenceLedger.appendEvent(
             executionId = executionId,
-            eventType = "IGNITE",
-            payload = "node=${profile.nodeRole}|horizon=${profile.temporalHorizonSeconds}s|provenance=LOCAL_SANDBOX_VALIDATED",
+            eventType = "PREFLIGHT",
+            payload = "node=${profile.nodeRole}|horizon=${profile.temporalHorizonSeconds}s|sandbox=${sandboxDiag.status}|provenance=LOCAL_HARNESS_VALIDATED",
             timestampEpochMs = nowEpochMs
         )
-        val learnEv = evidenceLedger.appendEvent(
+        evidenceLedger.appendEvent(
             executionId = executionId,
-            eventType = "LEARN",
-            payload = "generations=50|gamma_floor=${SubstrateInvariants.GAMMA_FLOOR}|coherence=0.0310",
+            eventType = "AST_CONTRACT",
+            payload = "cmd=${sanitizedCmd.executable}|gamma_floor=${SubstrateInvariants.GAMMA_FLOOR}|valid=${dnaValidation.valid}",
             timestampEpochMs = nowEpochMs + 10L
         )
-        val dnaEv = evidenceLedger.appendEvent(
+        evidenceLedger.appendEvent(
             executionId = executionId,
             eventType = "DNA",
             payload = "digest=${dnaValidation.genomeDigestSha256}|h8_norm=${h8Vector.norm}",
@@ -106,10 +108,8 @@ class LocalExecutionAdapter(
         val merkleRoot = evidenceLedger.computeMerkleRoot()
 
         val replLines = listOf(
-            "osiris::}{> /ignite",
-            "[${profile.nodeRole}] Initialized 11D CRSM Substrate (horizon=${profile.temporalHorizonSeconds}s, gamma_floor=${SubstrateInvariants.GAMMA_FLOOR})",
-            "osiris::}{> /learn 50",
-            "[LEARN] Zero-backprop autopoietic evolution accepted: gamma=0.0310 <= ${SubstrateInvariants.GAMMA_FLOOR}",
+            "osiris::}{> /status",
+            "[${profile.nodeRole}] Governed local contract harness (horizon=${profile.temporalHorizonSeconds}s, sandbox=${sandboxDiag.status})",
             "osiris::}{> /dna \"${intent.title}\"",
             "[DNA] L0 AST Firewall PASSED. H8 digest=${dnaValidation.genomeDigestSha256}",
             "osiris::}{> /ledger",

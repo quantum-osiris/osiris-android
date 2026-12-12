@@ -1,0 +1,49 @@
+name: Android CI
+
+on:
+  push:
+    branches: [main, "feat/**", "fix/**"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  jvm-and-governance:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      GRADLE_OPTS: "-Xmx3g -XX:MaxMetaspaceSize=768m -Dfile.encoding=UTF-8"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Static governance & namespace hygiene check
+        run: |
+          ! git grep -n "com.example.osirisandroid" -- '*.kt' '*.java' '*.kts' '*.xml'
+          ! git grep -n "osiris-offline-draft-aes256-key" -- '*.kt' '*.java' '*.kts' '*.xml'
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Accept Android SDK licenses and ensure API 37 platform
+        run: |
+          if [ -n "${ANDROID_HOME:-}" ] && [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" >/dev/null 2>&1 || true
+          fi
+
+      - name: Run JVM unit suites and debug APK assembly across modules
+        run: ./gradlew :sdk:test :dnalang-adapter:test :governance:test :evidence:test :evaluation:test :runtime-bridge:test :execution:test :keyboard:test :demo:test :app:testDebugUnitTest assembleDebug --no-daemon
+
+      - name: Run deploy gate regression suite & generate CycloneDX SBOM
+        run: |
+          python3 -m venv /tmp/ci-venv
+          /tmp/ci-venv/bin/pip install --quiet pytest "git+https://github.com/quantum-osiris/osiris-governance.git@91412450699f7d632382fa9b335a2fac8b540187"
+          /tmp/ci-venv/bin/pytest -q devops/release-gates/test_deploy_gate.py
+          /tmp/ci-venv/bin/python devops/signing/verify_provenance.py --write-sbom build/osiris-android-sbom.cdx.json

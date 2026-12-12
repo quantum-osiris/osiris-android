@@ -5,7 +5,7 @@ plugins {
 
 android {
     namespace = "org.osiris.android.keyboard"
-    compileSdk = 36
+    compileSdk = 37
 
     defaultConfig {
         minSdk = 33
@@ -38,8 +38,8 @@ dependencies {
     api(project(":sdk"))
     api(project(":dnalang-adapter"))
     api(project(":governance"))
-    api(project(":runtime-bridge"))
-    api(project(":execution"))
     implementation(libs.androidx.core.ktx)
+    implementation(libs.androidx.autofill)
+    implementation(libs.kotlinx.coroutines.core)
     testImplementation(libs.junit)
 }

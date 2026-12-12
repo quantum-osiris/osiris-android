@@ -28,7 +28,11 @@ data class FoldDisplayContext(
     val userFloatingOverride: Boolean = false,
     val oneHandedDock: OneHandedDock = OneHandedDock.NONE,
     val floatingOffsetXDp: Int = 24,
-    val floatingOffsetYDp: Int = 48
+    val floatingOffsetYDp: Int = 48,
+    val showMicroSpine: Boolean = false,
+    val customSplitGutterDp: Int? = null,
+    val heightScale: Float = 1.0f,
+    val isBubbleOrMultiWindow: Boolean = false
 )
 
 @Serializable
@@ -51,7 +55,8 @@ data class KeyboardGeometrySpec(
     val maxHeightBelowHingeDp: Int?,
     val isDraggableFloating: Boolean,
     val floatingXDp: Int,
-    val floatingYDp: Int
+    val floatingYDp: Int,
+    val showMicroSpine: Boolean = false
 )
 
 object FoldAdaptiveLayoutEngine {
@@ -59,6 +64,9 @@ object FoldAdaptiveLayoutEngine {
     fun resolveMode(ctx: FoldDisplayContext): KeyboardFoldLayoutMode {
         if (ctx.isExternalDisplay) {
             return KeyboardFoldLayoutMode.EXTERNAL_DISPLAY_COMPACT
+        }
+        if (ctx.isBubbleOrMultiWindow && ctx.widthDp < 520 && !ctx.userFloatingOverride) {
+            return KeyboardFoldLayoutMode.COVER_COMPACT
         }
         if (ctx.userFloatingOverride) {
             return KeyboardFoldLayoutMode.FLOATING_WINDOW
@@ -108,7 +116,7 @@ object FoldAdaptiveLayoutEngine {
             )
 
             KeyboardFoldLayoutMode.SPLIT_ERGONOMIC_UNFOLDED -> {
-                val centerGap = (safeW * 0.16).toInt().coerceIn(88, 168)
+                val centerGap = ctx.customSplitGutterDp?.coerceIn(48, 168) ?: (safeW * 0.16).toInt().coerceIn(88, 168)
                 KeyboardGeometrySpec(
                     mode = mode,
                     containerWidthDp = safeW,
@@ -121,7 +129,8 @@ object FoldAdaptiveLayoutEngine {
                     maxHeightBelowHingeDp = null,
                     isDraggableFloating = false,
                     floatingXDp = 0,
-                    floatingYDp = 0
+                    floatingYDp = 0,
+                    showMicroSpine = ctx.showMicroSpine
                 )
             }
 
@@ -141,7 +150,8 @@ object FoldAdaptiveLayoutEngine {
                     maxHeightBelowHingeDp = availableBelowHinge,
                     isDraggableFloating = false,
                     floatingXDp = 0,
-                    floatingYDp = 0
+                    floatingYDp = 0,
+                    showMicroSpine = ctx.showMicroSpine
                 )
             }
 
@@ -194,7 +204,8 @@ object FoldAdaptiveLayoutEngine {
                     maxHeightBelowHingeDp = null,
                     isDraggableFloating = false,
                     floatingXDp = 0,
-                    floatingYDp = 0
+                    floatingYDp = 0,
+                    showMicroSpine = ctx.showMicroSpine
                 )
             }
 
@@ -212,7 +223,8 @@ object FoldAdaptiveLayoutEngine {
                     maxHeightBelowHingeDp = null,
                     isDraggableFloating = false,
                     floatingXDp = 0,
-                    floatingYDp = 0
+                    floatingYDp = 0,
+                    showMicroSpine = ctx.showMicroSpine
                 )
             }
 

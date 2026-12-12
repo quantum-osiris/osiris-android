@@ -1,6 +1,11 @@
 package org.osiris.android.keyboard.consumer
 
 import kotlinx.serialization.Serializable
+import org.osiris.android.keyboard.layers.SecretClipFingerprint
+import org.osiris.android.keyboard.layers.SecretFingerprintFormatter
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.nio.charset.StandardCharsets
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
@@ -90,12 +95,48 @@ enum class KeyboardLocaleSubtype(
 // ---------------------------------------------------------------------------
 
 class OfflineLexiconPredictor(
-    seedVocabulary: Map<String, Int> = DEFAULT_VOCABULARY,
-    seedBigrams: Map<String, List<String>> = DEFAULT_BIGRAMS
+    seedVocabulary: Map<String, Int> = AospFrequencyLexicon.UNIGRAMS,
+    seedBigrams: Map<String, List<String>> = AospFrequencyLexicon.BIGRAMS,
+    var systemSpellCheckerSuggester: ((String) -> List<String>)? = null
 ) {
-    private val frequencies: Map<String, Int> = seedVocabulary
+    private val frequencies: MutableMap<String, Int> = LinkedHashMap(seedVocabulary)
+    private val prefixBuckets: MutableMap<Char, MutableList<String>> = HashMap<Char, MutableList<String>>().apply {
+        for (word in frequencies.keys) {
+            if (word.isNotEmpty()) {
+                getOrPut(word[0]) { mutableListOf() }.add(word)
+            }
+        }
+    }
+
+    @Synchronized
+    fun learnDynamicTerms(
+        terms: List<String>,
+        weightBoost: Int = 650,
+        consentGranted: Boolean = true
+    ) {
+        if (!consentGranted) return
+        for (raw in terms) {
+            val clean = raw.trim().lowercase()
+            if (clean.length in 2..24 && clean.any { it.isLetter() }) {
+                val isNew = !frequencies.containsKey(clean)
+                val current = frequencies[clean] ?: weightBoost
+                frequencies[clean] = (current + 25).coerceAtMost(985)
+                if (isNew) {
+                    prefixBuckets.getOrPut(clean[0]) { mutableListOf() }.add(clean)
+                }
+            }
+        }
+    }
+
+    @Synchronized
+    fun vocabularySnapshot(): Set<String> = frequencies.keys.toSet()
+
+    @Synchronized
+    fun vocabularySize(): Int = frequencies.size
+
     private val bigrams: Map<String, List<String>> = seedBigrams
 
+    @Synchronized
     fun suggest(
         currentPrefix: String,
         previousWord: String? = null,
@@ -109,26 +150,41 @@ class OfflineLexiconPredictor(
             return if (prev != null) bigrams[prev].orEmpty().take(limit) else emptyList()
         }
 
-        val exactAndPrefix = frequencies.entries
+        val firstCharPool = prefixBuckets[prefix[0]].orEmpty()
+        val exactAndPrefix = firstCharPool
             .asSequence()
-            .filter { (word, _) -> word.startsWith(prefix) }
-            .sortedByDescending { it.value }
-            .map { it.key }
+            .filter { word -> word.startsWith(prefix) }
+            .sortedByDescending { frequencies[it] ?: 0 }
             .toMutableList()
 
         if (exactAndPrefix.size < limit && prefix.length >= 3) {
-            val fuzzy = frequencies.entries
-                .asSequence()
-                .filter { (word, _) ->
+            // Candidate words within edit-distance <= 1 either share first char or differ at position 0
+            val candidatePool: Sequence<String> = if (firstCharPool.size >= 32) {
+                firstCharPool.asSequence()
+            } else {
+                frequencies.keys.asSequence()
+            }
+            val fuzzy = candidatePool
+                .filter { word ->
                     kotlin.math.abs(word.length - prefix.length) <= 1 &&
                         word !in exactAndPrefix &&
                         isEditDistanceAtMostOne(prefix, word)
                 }
-                .sortedByDescending { it.value }
-                .map { it.key }
+                .sortedByDescending { frequencies[it] ?: 0 }
             for (cand in fuzzy) {
                 exactAndPrefix.add(cand)
                 if (exactAndPrefix.size >= limit) break
+            }
+        }
+
+        if (exactAndPrefix.size < limit && prefix.length >= 2) {
+            val spellExtras = runCatching { systemSpellCheckerSuggester?.invoke(prefix).orEmpty() }.getOrDefault(emptyList())
+            for (extra in spellExtras) {
+                val clean = extra.trim().lowercase()
+                if (clean.isNotEmpty() && clean !in exactAndPrefix) {
+                    exactAndPrefix.add(clean)
+                    if (exactAndPrefix.size >= limit) break
+                }
             }
         }
 
@@ -169,23 +225,112 @@ class OfflineLexiconPredictor(
     }
 
     companion object {
-        val DEFAULT_VOCABULARY: Map<String, Int> = mapOf(
-            "the" to 1000, "and" to 950, "for" to 900, "with" to 880, "that" to 860,
-            "this" to 850, "from" to 830, "have" to 810, "verify" to 790, "quantum" to 785,
-            "circuit" to 780, "organism" to 775, "genome" to 770, "gene" to 765, "syndrome" to 760,
-            "qubit" to 755, "qubits" to 750, "statevector" to 745, "ledger" to 740, "receipt" to 735,
-            "governance" to 730, "capability" to 725, "sandbox" to 720, "terminal" to 715,
-            "kotlin" to 710, "python" to 705, "function" to 700, "return" to 695, "import" to 690,
-            "osiris" to 920, "alpha" to 680, "beta" to 675, "deploy" to 670, "test" to 665,
-            "hola" to 600, "gracias" to 590, "bonjour" to 600, "merci" to 590, "danke" to 590
-        )
+        val DEFAULT_VOCABULARY: Map<String, Int>
+            get() = AospFrequencyLexicon.UNIGRAMS
 
-        val DEFAULT_BIGRAMS: Map<String, List<String>> = mapOf(
-            "quantum" to listOf("circuit", "statevector", "syndrome"),
-            "verify" to listOf("ledger", "receipt", "circuit"),
-            "node" to listOf("alpha", "beta"),
-            "osiris" to listOf("ledger", "governance", "sandbox")
-        )
+        val DEFAULT_BIGRAMS: Map<String, List<String>>
+            get() = AospFrequencyLexicon.BIGRAMS
+    }
+}
+
+/**
+ * Loads the bundled Apache-2.0 AOSP + OSIRIS English frequency unigram (~7,300+ words) and bigram
+ * lexicon from Java/APK classpath resources (`lexicon/en_us_aosp_unigrams.tsv` & `en_us_aosp_bigrams.tsv`),
+ * with a deterministic fallback seed if resources are stripped.
+ */
+object AospFrequencyLexicon {
+    private val FALLBACK_SEED: Map<String, Int> = mapOf(
+        "the" to 1000, "and" to 950, "for" to 900, "with" to 880, "that" to 860,
+        "this" to 850, "from" to 830, "have" to 810, "verify" to 790, "quantum" to 995,
+        "circuit" to 910, "organism" to 865, "genome" to 860, "gene" to 855, "syndrome" to 850,
+        "qubit" to 992, "qubits" to 990, "statevector" to 890, "ledger" to 885, "receipt" to 880,
+        "governance" to 870, "capability" to 725, "sandbox" to 720, "terminal" to 715,
+        "kotlin" to 750, "python" to 745, "function" to 700, "return" to 695, "import" to 690,
+        "osiris" to 996, "enhance" to 950, "alpha" to 735, "beta" to 730, "deploy" to 670, "test" to 665,
+        "hola" to 610, "gracias" to 600, "bonjour" to 610, "merci" to 600, "danke" to 600
+    )
+
+    private val FALLBACK_BIGRAMS: Map<String, List<String>> = mapOf(
+        "quantum" to listOf("circuit", "statevector", "syndrome"),
+        "verify" to listOf("ledger", "receipt", "circuit"),
+        "node" to listOf("alpha", "beta", "status"),
+        "osiris" to listOf("enhance", "ledger", "governance"),
+        "thank" to listOf("you", "everyone"),
+        "looking" to listOf("forward", "into")
+    )
+
+    val UNIGRAMS: Map<String, Int> by lazy {
+        val out = LinkedHashMap<String, Int>(8192)
+        val stream = AospFrequencyLexicon::class.java.classLoader
+            ?.getResourceAsStream("lexicon/en_us_aosp_unigrams.tsv")
+        if (stream != null) {
+            BufferedReader(InputStreamReader(stream, StandardCharsets.UTF_8)).useLines { lines ->
+                for (raw in lines) {
+                    val line = raw.trim()
+                    if (line.isEmpty() || line.startsWith("#")) continue
+                    val tab = line.indexOf('\t')
+                    if (tab <= 0) continue
+                    val word = line.substring(0, tab).trim().lowercase()
+                    val weight = line.substring(tab + 1).trim().toIntOrNull() ?: continue
+                    if (word.isNotEmpty()) out[word] = weight
+                }
+            }
+        }
+        for ((k, v) in FALLBACK_SEED) {
+            val cur = out[k]
+            if (cur == null || v > cur) out[k] = v
+        }
+        out
+    }
+
+    val BIGRAMS: Map<String, List<String>> by lazy {
+        val out = LinkedHashMap<String, List<String>>(512)
+        val stream = AospFrequencyLexicon::class.java.classLoader
+            ?.getResourceAsStream("lexicon/en_us_aosp_bigrams.tsv")
+        if (stream != null) {
+            BufferedReader(InputStreamReader(stream, StandardCharsets.UTF_8)).useLines { lines ->
+                for (raw in lines) {
+                    val line = raw.trim()
+                    if (line.isEmpty() || line.startsWith("#")) continue
+                    val tab = line.indexOf('\t')
+                    if (tab <= 0) continue
+                    val prev = line.substring(0, tab).trim().lowercase()
+                    val nextList = line.substring(tab + 1).split(",")
+                        .map { it.trim().lowercase() }
+                        .filter { it.isNotEmpty() }
+                    if (prev.isNotEmpty() && nextList.isNotEmpty()) {
+                        out[prev] = nextList
+                    }
+                }
+            }
+        }
+        for ((k, v) in FALLBACK_BIGRAMS) {
+            if (!out.containsKey(k)) out[k] = v
+        }
+        out
+    }
+}
+
+/**
+ * Split-keyboard center key partitioner (Fold 8 inner display ergonomics, S5/S6 vs S9).
+ * When `repeatCenterKeys = true`, centre letters (`G` on 9-key row, `V` on 7-key row) appear
+ * on BOTH halves so either thumb can reach them comfortably.
+ */
+object SplitRowPartitioner {
+    fun partition(
+        chars: List<String>,
+        isAlphaRow: Boolean,
+        repeatCenterKeys: Boolean
+    ): Pair<List<String>, List<String>> {
+        if (chars.isEmpty()) return emptyList<String>() to emptyList()
+        val splitMid = (chars.size + 1) / 2
+        if (!repeatCenterKeys || !isAlphaRow || chars.size % 2 == 0) {
+            return chars.subList(0, splitMid) to chars.subList(splitMid, chars.size)
+        }
+        // Odd-length alpha rows (9 keys: A..G | G..L; 7 keys: Z..V | V..M) duplicate index `splitMid - 1`
+        val left = chars.subList(0, splitMid)
+        val right = chars.subList((splitMid - 1).coerceAtLeast(0), chars.size)
+        return left to right
     }
 }
 
@@ -263,14 +408,7 @@ class SafeClipboardBuffer(
     private val ttlMillis: Long = 15 * 60 * 1000L
 ) {
     private val items = ArrayDeque<SafeClipboardEntry>()
-
-    private val SECRET_VALUE_PATTERNS = listOf(
-        Regex("""\bsk-[A-Za-z0-9_-]{16,}"""),
-        Regex("""\bgh[pousr]_[A-Za-z0-9]{20,}"""),
-        Regex("""\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"""),
-        Regex("""-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"""),
-        Regex("""\bsbp_[A-Za-z0-9]{20,}""")
-    )
+    private val secretFingerprints = ArrayDeque<SecretClipFingerprint>()
 
     @Synchronized
     fun recordCopiedText(
@@ -282,7 +420,18 @@ class SafeClipboardBuffer(
         pruneExpired(nowEpochMs)
         if (isExtraSensitiveFlagSet || isCurrentFieldSensitive) return false
         if (text.isBlank() || text.length > 16_384) return false
-        if (SECRET_VALUE_PATTERNS.any { it.containsMatchIn(text) }) return false
+
+        // NEXUS Invariant 8: token-shaped clips NEVER enter raw clipboard storage, ledgers, or models;
+        // only `(kind, length, sha256[:10])` is retained until TTL expiry.
+        val secretFp = SecretFingerprintFormatter.fingerprintIfSecret(text, nowEpochMs)
+        if (secretFp != null) {
+            secretFingerprints.removeAll { it.sha256Prefix10 == secretFp.sha256Prefix10 && it.kind == secretFp.kind }
+            while (secretFingerprints.size >= maxItems) {
+                secretFingerprints.removeFirst()
+            }
+            secretFingerprints.addLast(secretFp)
+            return false
+        }
 
         items.removeAll { it.text == text && !it.pinned }
         while (items.size >= maxItems) {
@@ -306,12 +455,20 @@ class SafeClipboardBuffer(
     }
 
     @Synchronized
+    fun listSecretFingerprints(nowEpochMs: Long = System.currentTimeMillis()): List<SecretClipFingerprint> {
+        pruneExpired(nowEpochMs)
+        return secretFingerprints.reversed()
+    }
+
+    @Synchronized
     fun clearAll() {
         items.clear()
+        secretFingerprints.clear()
     }
 
     private fun pruneExpired(nowEpochMs: Long) {
         items.removeAll { !it.pinned && (nowEpochMs - it.capturedAtEpochMs) > ttlMillis }
+        secretFingerprints.removeAll { (nowEpochMs - it.capturedAtEpochMs) > ttlMillis }
     }
 }
 

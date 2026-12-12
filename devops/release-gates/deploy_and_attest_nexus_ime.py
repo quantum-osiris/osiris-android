@@ -427,7 +427,7 @@ def main() -> int:
         "-r",
         "-e",
         "class",
-        "com.example.osirisandroid.ime.NexusImePhysicalDeviceTest",
+        "org.osiris.android.app.ime.NexusImePhysicalDeviceTest",
         "org.osiris.android.test/androidx.test.runner.AndroidJUnitRunner",
     ], timeout=120)
     instr_out = (instr_proc.stdout + "\n" + instr_proc.stderr).strip()

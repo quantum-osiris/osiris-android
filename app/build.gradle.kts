@@ -5,14 +5,14 @@ plugins {
 }
 
 android {
-    namespace = "com.example.osirisandroid"
-    compileSdk = 36
+    namespace = "org.osiris.android.app"
+    compileSdk = 37
     defaultConfig {
         applicationId = "org.osiris.android"
         minSdk = 33
-        targetSdk = 36
-        versionCode = 2
-        versionName = "2.0.0-nexus"
+        targetSdk = 37
+        versionCode = 4
+        versionName = "3.1.0-nexus"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

@@ -12,13 +12,13 @@
     "errors": 0,
     "suites": [
       {
-        "suite": "com.example.osirisandroid.PixelFoldWorkspaceTest",
+        "suite": "org.osiris.android.app.PixelFoldWorkspaceTest",
         "tests": 6,
         "failures": 0,
         "errors": 0
       },
       {
-        "suite": "com.example.osirisandroid.ui.main.MainScreenViewModelTest",
+        "suite": "org.osiris.android.app.ui.main.MainScreenViewModelTest",
         "tests": 2,
         "failures": 0,
         "errors": 0

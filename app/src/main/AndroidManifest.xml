@@ -1,7 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- Minimal explicitly justified permissions (AT-SEC-08) -->
+    <!-- Minimal explicitly justified permissions (AT-SEC-08 / Android 17 API 37) -->
+    <permission
+        android:name="org.osiris.android.permission.BIND_OSIRIS_BROKER"
+        android:protectionLevel="signature" />
+
+    <uses-permission android:name="org.osiris.android.permission.BIND_OSIRIS_BROKER" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
@@ -18,7 +23,8 @@
         android:theme="@style/Theme.OSIRISAndroid">
         <activity
             android:name=".MainActivity"
-            android:configChanges="screenSize|smallestScreenSize|screenLayout|orientation"
+            android:allowEmbedded="true"
+            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenLayout|screenSize|smallestScreenSize|density|uiMode|colorMode"
             android:resizeableActivity="true"
             android:exported="true">
             <intent-filter>
@@ -26,6 +32,89 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <activity
+            android:name=".settings.OsirisKeyboardSettingsActivity"
+            android:allowEmbedded="true"
+            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenLayout|screenSize|smallestScreenSize|density|uiMode|colorMode"
+            android:resizeableActivity="true"
+            android:label="OSIRIS NEXUS Keyboard Settings"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.APPLICATION_PREFERENCES" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
+        <!-- Signature-guarded OSIRIS Broker IPC Service (NEXUS Invariant 1 & 4) -->
+        <service
+            android:name=".broker.OsirisBrokerService"
+            android:permission="org.osiris.android.permission.BIND_OSIRIS_BROKER"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="org.osiris.android.action.BIND_OSIRIS_BROKER" />
+            </intent-filter>
+        </service>
+
+        <!-- Wave 2 (N-05): "OSIRIS Enhance everywhere" floating text-selection toolbar action -->
+        <activity
+            android:name=".surfaces.OsirisProcessTextActivity"
+            android:label="OSIRIS Enhance"
+            android:excludeFromRecents="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.PROCESS_TEXT" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+        </activity>
+
+        <activity-alias
+            android:name=".surfaces.OsirisCheckClaimsAlias"
+            android:targetActivity=".surfaces.OsirisProcessTextActivity"
+            android:label="OSIRIS Check Claims"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.PROCESS_TEXT" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+        </activity-alias>
+
+        <!-- Wave 2 Share Target: "Send to OSIRIS" (OpenQASM 3 / DNA-Lang / outreach drafts) -->
+        <activity
+            android:name=".surfaces.OsirisShareTargetActivity"
+            android:label="Send to OSIRIS"
+            android:excludeFromRecents="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+        </activity>
+
+        <!-- Wave 2 Quick Settings Tile -->
+        <service
+            android:name=".surfaces.OsirisNodeQuickTileService"
+            android:icon="@mipmap/ic_launcher"
+            android:label="OSIRIS Nodes"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <!-- Wave 2 Android 11+ Device Controls & One UI 9 Charging Screen Saver Provider -->
+        <service
+            android:name=".surfaces.OsirisDeviceControlsService"
+            android:label="OSIRIS Sovereign Console"
+            android:permission="android.permission.BIND_CONTROLS"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.service.controls.ControlsProviderService" />
+            </intent-filter>
+        </service>
     </application>
 
 </manifest>
