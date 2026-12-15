@@ -78,12 +78,23 @@ object CapabilityGapAnalyzer {
 }
 
 @Serializable
-private data class BetaWorkerResponse(
+data class BetaWorkerResponse(
     val ok: Boolean = false,
     val error: String? = null,
     val output_text: String? = null,
     val model_used: String? = null,
-    val execution_class: String? = null
+    val execution_class: String? = null,
+    val execution_id: String? = null,
+    val task_id: String? = null,
+    val receipt_jcs_sha256: String? = null,
+    val responder_node: String? = null
+)
+
+/** ACT-09: last dispatch phase timings (payload build vs sign+transport). */
+data class DispatchTiming(
+    val payloadBuildMs: Long,
+    val signTransportMs: Long,
+    val totalMs: Long
 )
 
 private val BETA_JSON = Json { ignoreUnknownKeys = true }
@@ -91,6 +102,9 @@ private val BETA_JSON = Json { ignoreUnknownKeys = true }
 class LoopbackSubstrateDispatcher(
     private val betaPoster: FixedLengthLoopbackPoster = DefaultFixedLengthLoopbackPoster
 ) {
+    @Volatile
+    var lastDispatchTiming: DispatchTiming? = null
+
 
     companion object {
         const val LOOPBACK_HOST = "127.0.0.1"
@@ -339,12 +353,58 @@ class LoopbackSubstrateDispatcher(
         return resp.output_text.orEmpty()
     }
 
-    private fun postBeta8790EnhanceBytes(payloadBytes: ByteArray): LoopbackHttpResult {
-        val url = "http://$LOOPBACK_HOST:$PORT_NODE_BETA_WORKER/v1/enhance"
+    private fun postBeta8790EnhanceBytes(payloadBytes: ByteArray): LoopbackHttpResult =
+        postBeta8790("/v1/enhance", payloadBytes, 60_000)
+
+    /**
+     * ACT-10: governed engineering-task execution on Node Beta (`/v1/cli/execute`).
+     * Caller MUST have passed the explicit authorization transition first
+     * (HorusTaskLifecycle: QUEUED only from AWAITING_AUTHORIZATION).
+     */
+    suspend fun dispatchBeta8790TaskExecute(
+        command: String,
+        receipt: Sys021EvidenceReceipt
+    ): BetaWorkerResponse = withContext(Dispatchers.IO) {
+        val t0 = System.nanoTime()
+        val text = Sys021TextSanitizer.sanitize(command).cleanText
+        Sys025StaticFirewall.assertSafePayload(text)
+        val payload = Rfc8785Jcs.canonicalize(
+            mapOf(
+                "schema" to "osiris.ndjson-worker-req.v1",
+                "mode" to "execute",
+                "command" to text,
+                "task_id" to "ime-task-${receipt.monotonicNonce}",
+                "intent_digest_sha256" to receipt.eventHash,
+                "action_fingerprint" to receipt.eventHash,
+                "signature_ed25519" to receipt.signatureEd25519Hex,
+                "signer_pubkey_ed25519" to receipt.signerPubKeyHex,
+                "timestamp_ns" to receipt.timestampNs,
+                "monotonic_nonce" to receipt.monotonicNonce,
+                "preset" to "grounded_sys024"
+            )
+        )
+        val payloadBytes = payload.toByteArray(StandardCharsets.UTF_8)
+        if (payloadBytes.size > MAX_HUD_PAYLOAD_BYTES) {
+            throw GovernancePolicyException(413, "capsule exceeds 64 KiB cap")
+        }
+        val t1 = System.nanoTime()
+        val result = postBeta8790("/v1/cli/execute", payloadBytes, 120_000)
+        val t2 = System.nanoTime()
+        lastDispatchTiming = DispatchTiming(
+            payloadBuildMs = (t1 - t0) / 1_000_000,
+            signTransportMs = (t2 - t1) / 1_000_000,
+            totalMs = (t2 - t0) / 1_000_000
+        )
+        runCatching { BETA_JSON.decodeFromString<BetaWorkerResponse>(result.body) }.getOrNull()
+            ?: throw GovernancePolicyException(502, "Non-JSON reply from β:8790 (HTTP ${result.statusCode})")
+    }
+
+    private fun postBeta8790(path: String, payloadBytes: ByteArray, readTimeoutMs: Int): LoopbackHttpResult {
+        val url = "http://$LOOPBACK_HOST:$PORT_NODE_BETA_WORKER$path"
         require(URI(url).host == LOOPBACK_HOST || URI(url).host == "localhost") {
             "β worker dispatch is loopback-only"
         }
-        return betaPoster.postJson(url, payloadBytes, 5_000, 60_000)
+        return betaPoster.postJson(url, payloadBytes, 5_000, readTimeoutMs)
     }
 
     private fun checkHttp200(urlString: String): Boolean = try {

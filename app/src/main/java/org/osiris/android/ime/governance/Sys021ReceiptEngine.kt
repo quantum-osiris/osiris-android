@@ -42,6 +42,23 @@ object Sys021TextSanitizer {
         (cp in 0x00..0x08) || cp == 0x0B || cp == 0x0C || (cp in 0x0E..0x1F) ||
             cp == 0x7F || (cp in 0x80..0x9F)
 
+    /**
+     * ACT-08: commit-safe text. In a terminal (PTY) editor, an embedded CR/LF
+     * inside commitText() is delivered to the shell as Enter and would EXECUTE
+     * the line — so terminal-context commit strips CR/LF in addition to all
+     * forbidden control chars (ESC/CSI included). Prose editors keep newlines
+     * (a newline there is inert). This is a structural control, not a
+     * string-matching filter on command content.
+     */
+    fun sanitizeForCommit(raw: String, terminalContext: Boolean): String {
+        val base = sanitize(raw).cleanText
+        return if (terminalContext) {
+            base.filter { it != '\n' && it != '\r' }
+        } else {
+            base
+        }
+    }
+
     fun sanitize(raw: String): SanitizedPayload {
         val normalized = raw.replace("\r\n", "\n").replace('\r', '\n')
         val sb = StringBuilder(normalized.length)
