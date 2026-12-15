@@ -1,28 +1,28 @@
 package org.osiris.android.ime.prefs
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.os.Build
 import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.datastore.core.DataStore
-import androidx.datastore.preferences.core.Preferences
-import androidx.datastore.preferences.core.booleanPreferencesKey
-import androidx.datastore.preferences.core.edit
-import androidx.datastore.preferences.core.emptyPreferences
-import androidx.datastore.preferences.core.intPreferencesKey
-import androidx.datastore.preferences.core.stringPreferencesKey
-import androidx.datastore.preferences.preferencesDataStore
-import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import org.osiris.android.ime.cloud.CloudProvider
-import kotlinx.coroutines.flow.catch
-import kotlinx.coroutines.flow.map
-import java.io.IOException
 
-val Context.osirisImeDataStore: DataStore<Preferences> by preferencesDataStore(
-    name = "osiris_nexus_ime_prefs_v2"
-)
+/**
+ * Single canonical SharedPreferences file (MODE_PRIVATE) for the whole
+ * `org.osiris.android` process: both [org.osiris.android.ime.settings.OsirisImeSettingsActivity]
+ * and the live IME Compose surface read/write this exact file, and a strong
+ * [SharedPreferences.OnSharedPreferenceChangeListener] reference pushes every
+ * mutation into a [StateFlow] so Compose sees changes immediately (no IME restart).
+ */
+const val IME_PREFS_NAME = "osiris_nexus_ime_prefs_v2"
+
+val Context.osirisImeSharedPrefs: SharedPreferences
+    get() = getSharedPreferences(IME_PREFS_NAME, Context.MODE_PRIVATE)
 
 enum class ImeLayoutMode(val label: String) {
     SPLIT("Samsung Split"),
@@ -34,6 +34,44 @@ enum class ImeLayoutMode(val label: String) {
     companion object {
         fun fromName(raw: String?, fallback: ImeLayoutMode): ImeLayoutMode =
             entries.firstOrNull { it.name == raw } ?: fallback
+    }
+}
+
+/** Phase-1.2 split-layout policy resolved against device posture. */
+enum class SplitLayoutMode(val label: String) {
+    AUTO_POSTURE("Auto (posture)"),
+    ALWAYS_SPLIT("Always Split"),
+    ALWAYS_UNIFIED("Always Unified");
+
+    companion object {
+        fun fromName(raw: String?): SplitLayoutMode =
+            entries.firstOrNull { it.name == raw } ?: AUTO_POSTURE
+    }
+}
+
+/** Phase-1.2 discrete key-height scale. */
+enum class KeyHeightScale(val label: String, val dp: Int) {
+    COMPACT("Compact 40dp", 40),
+    NORMAL("Normal 46dp", 46),
+    TALL("Tall 52dp", 52);
+
+    companion object {
+        fun fromName(raw: String?): KeyHeightScale =
+            entries.firstOrNull { it.name == raw } ?: NORMAL
+    }
+}
+
+/** Phase-1.2/4 AI backend routing target. Loopback URLs are strictly 127.0.0.1. */
+enum class AiBackendMode(val label: String, val loopbackBaseUrl: String?) {
+    LITERT_LM_ON_DEVICE("LiteRT-LM On-Device (NPU→GPU→CPU)", null),
+    ALPHA_OLLAMA_11434("α Ollama :11434 (llama3.2:3b)", "http://127.0.0.1:11434"),
+    ALPHA_HORUS_8775("α Horus :8775", "http://127.0.0.1:8775"),
+    BETA_WORKER_8790("β Worker :8790 (SYS-021 NDJSON)", "http://127.0.0.1:8790"),
+    CLOUD_FRONTIER_HTTPS("☁ Cloud HTTPS (BYOK vault)", null);
+
+    companion object {
+        fun fromName(raw: String?): AiBackendMode =
+            entries.firstOrNull { it.name == raw } ?: LITERT_LM_ON_DEVICE
     }
 }
 
@@ -135,13 +173,17 @@ fun resolveImeThemePalette(preset: ImeThemePreset): ImeThemePalette {
 data class ImeConfig(
     val unfoldedLayoutMode: ImeLayoutMode = ImeLayoutMode.SPLIT,
     val foldedLayoutMode: ImeLayoutMode = ImeLayoutMode.STANDARD,
+    val splitLayoutMode: SplitLayoutMode = SplitLayoutMode.AUTO_POSTURE,
     val splitGutterWidthDp: Int = DEFAULT_SAMSUNG_SPLIT_GUTTER_DP,
-    val keyHeightDp: Int = DEFAULT_KEY_HEIGHT_DP,
+    val keyHeightScale: KeyHeightScale = KeyHeightScale.NORMAL,
     val showNumberRow: Boolean = true,
     val showKeyBorders: Boolean = true,
     val showSecondaryHints: Boolean = true,
+    val showTerminalSnippetBar: Boolean = true,
+    val customSnippets: List<String> = emptyList(),
     val hapticsEnabled: Boolean = true,
     val hapticDurationMs: Int = 12,
+    val keypressSoundEnabled: Boolean = false,
     val longPressDelayMs: Int = 240,
     val spacebarTrackpadEnabled: Boolean = true,
     val backspaceSwipeDeleteEnabled: Boolean = true,
@@ -150,144 +192,255 @@ data class ImeConfig(
     val allowTermuxNoPersonalizedFlag: Boolean = true,
     val showTerminalHudInTermux: Boolean = true,
     val forceManualBypassMask: Boolean = false,
-    val activeCloudProvider: CloudProvider = CloudProvider.GEMINI
+    val activeCloudProvider: CloudProvider = CloudProvider.GEMINI,
+    val aiBackendMode: AiBackendMode = AiBackendMode.LITERT_LM_ON_DEVICE,
+    val allowLocalLoopbackFallback: Boolean = true
 ) {
+    /** Effective row key height in dp, derived from [keyHeightScale]. */
+    val keyHeightDp: Int get() = keyHeightScale.dp
+
     companion object {
         const val MIN_GUTTER_DP = 80
         const val MAX_GUTTER_DP = 220
         const val DEFAULT_SAMSUNG_SPLIT_GUTTER_DP = 156
 
-        const val MIN_KEY_HEIGHT_DP = 38
-        const val MAX_KEY_HEIGHT_DP = 62
-        const val DEFAULT_KEY_HEIGHT_DP = 46
-
         const val MIN_HAPTIC_MS = 1
         const val MAX_HAPTIC_MS = 40
 
         const val MIN_LONG_PRESS_MS = 150
-        const val MAX_LONG_PRESS_MS = 500
+        const val MAX_LONG_PRESS_MS = 350
+        const val DEFAULT_LONG_PRESS_MS = 200
+
+        const val SNIPPET_SEPARATOR = "\u0001"
     }
 }
 
-class ImePreferencesRepository(private val dataStore: DataStore<Preferences>) {
-
-    private object Keys {
-        val UNFOLDED_MODE = stringPreferencesKey("unfolded_layout_mode")
-        val FOLDED_MODE = stringPreferencesKey("folded_layout_mode")
-        val SPLIT_GUTTER_DP = intPreferencesKey("split_gutter_width_dp")
-        val KEY_HEIGHT_DP = intPreferencesKey("key_height_dp")
-        val SHOW_NUMBER_ROW = booleanPreferencesKey("show_number_row")
-        val SHOW_KEY_BORDERS = booleanPreferencesKey("show_key_borders")
-        val SHOW_SECONDARY_HINTS = booleanPreferencesKey("show_secondary_hints")
-        val HAPTICS_ENABLED = booleanPreferencesKey("haptics_enabled")
-        val HAPTIC_DURATION_MS = intPreferencesKey("haptic_duration_ms")
-        val LONG_PRESS_DELAY_MS = intPreferencesKey("long_press_delay_ms")
-        val SPACEBAR_TRACKPAD = booleanPreferencesKey("spacebar_trackpad_enabled")
-        val BACKSPACE_SWIPE_DELETE = booleanPreferencesKey("backspace_swipe_delete_enabled")
-        val THEME_PRESET = stringPreferencesKey("theme_preset")
-        val ALLOW_TERMUX_RAW = booleanPreferencesKey("allow_verified_termux_raw_input")
-        val ALLOW_TERMUX_NO_PERSONALIZED = booleanPreferencesKey("allow_termux_no_personalized")
-        val SHOW_TERMINAL_HUD = booleanPreferencesKey("show_terminal_hud_in_termux")
-        val FORCE_MANUAL_BYPASS = booleanPreferencesKey("force_manual_bypass_mask")
-        val ACTIVE_CLOUD_PROVIDER = stringPreferencesKey("active_cloud_provider")
+/**
+ * Pure (Android-free) codec between [ImeConfig] and a string-keyed preference
+ * map, so the mapping is unit-testable on the JVM without Robolectric.
+ */
+object ImeConfigCodec {
+    object Keys {
+        const val UNFOLDED_MODE = "unfolded_layout_mode"
+        const val FOLDED_MODE = "folded_layout_mode"
+        const val SPLIT_LAYOUT_MODE = "split_layout_mode"
+        const val SPLIT_GUTTER_DP = "split_gutter_width_dp"
+        const val KEY_HEIGHT_SCALE = "key_height_scale"
+        const val SHOW_NUMBER_ROW = "show_number_row"
+        const val SHOW_KEY_BORDERS = "show_key_borders"
+        const val SHOW_SECONDARY_HINTS = "show_secondary_hints"
+        const val SHOW_TERMINAL_SNIPPET_BAR = "show_terminal_snippet_bar"
+        const val CUSTOM_SNIPPETS = "custom_snippets"
+        const val HAPTICS_ENABLED = "haptics_enabled"
+        const val HAPTIC_DURATION_MS = "haptic_duration_ms"
+        const val KEYPRESS_SOUND_ENABLED = "keypress_sound_enabled"
+        const val LONG_PRESS_DELAY_MS = "long_press_delay_ms"
+        const val SPACEBAR_TRACKPAD = "spacebar_trackpad_enabled"
+        const val BACKSPACE_SWIPE_DELETE = "backspace_swipe_delete_enabled"
+        const val THEME_PRESET = "theme_preset"
+        const val ALLOW_TERMUX_RAW = "allow_verified_termux_raw_input"
+        const val ALLOW_TERMUX_NO_PERSONALIZED = "allow_termux_no_personalized"
+        const val SHOW_TERMINAL_HUD = "show_terminal_hud_in_termux"
+        const val FORCE_MANUAL_BYPASS = "force_manual_bypass_mask"
+        const val ACTIVE_CLOUD_PROVIDER = "active_cloud_provider"
+        const val AI_BACKEND_MODE = "ai_backend_mode"
+        const val ALLOW_LOCAL_LOOPBACK_FALLBACK = "allow_local_loopback_fallback"
     }
 
-    val configFlow: Flow<ImeConfig> = dataStore.data
-        .catch { err ->
-            if (err is IOException) emit(emptyPreferences()) else throw err
+    fun decode(get: (String) -> Any?): ImeConfig {
+        fun str(key: String): String? = get(key) as? String
+        fun bool(key: String, def: Boolean): Boolean = (get(key) as? Boolean) ?: def
+        fun int(key: String, def: Int): Int =
+            (get(key) as? Int) ?: (get(key) as? Long)?.toInt() ?: def
+
+        return ImeConfig(
+            unfoldedLayoutMode = ImeLayoutMode.fromName(str(Keys.UNFOLDED_MODE), ImeLayoutMode.SPLIT),
+            foldedLayoutMode = ImeLayoutMode.fromName(str(Keys.FOLDED_MODE), ImeLayoutMode.STANDARD),
+            splitLayoutMode = SplitLayoutMode.fromName(str(Keys.SPLIT_LAYOUT_MODE)),
+            splitGutterWidthDp = int(Keys.SPLIT_GUTTER_DP, ImeConfig.DEFAULT_SAMSUNG_SPLIT_GUTTER_DP)
+                .coerceIn(ImeConfig.MIN_GUTTER_DP, ImeConfig.MAX_GUTTER_DP),
+            keyHeightScale = KeyHeightScale.fromName(str(Keys.KEY_HEIGHT_SCALE)),
+            showNumberRow = bool(Keys.SHOW_NUMBER_ROW, true),
+            showKeyBorders = bool(Keys.SHOW_KEY_BORDERS, true),
+            showSecondaryHints = bool(Keys.SHOW_SECONDARY_HINTS, true),
+            showTerminalSnippetBar = bool(Keys.SHOW_TERMINAL_SNIPPET_BAR, true),
+            customSnippets = str(Keys.CUSTOM_SNIPPETS)
+                ?.split(ImeConfig.SNIPPET_SEPARATOR)
+                ?.filter { it.isNotBlank() }
+                ?: emptyList(),
+            hapticsEnabled = bool(Keys.HAPTICS_ENABLED, true),
+            hapticDurationMs = int(Keys.HAPTIC_DURATION_MS, 12)
+                .coerceIn(ImeConfig.MIN_HAPTIC_MS, ImeConfig.MAX_HAPTIC_MS),
+            keypressSoundEnabled = bool(Keys.KEYPRESS_SOUND_ENABLED, false),
+            longPressDelayMs = int(Keys.LONG_PRESS_DELAY_MS, ImeConfig.DEFAULT_LONG_PRESS_MS)
+                .coerceIn(ImeConfig.MIN_LONG_PRESS_MS, ImeConfig.MAX_LONG_PRESS_MS),
+            spacebarTrackpadEnabled = bool(Keys.SPACEBAR_TRACKPAD, true),
+            backspaceSwipeDeleteEnabled = bool(Keys.BACKSPACE_SWIPE_DELETE, true),
+            themePreset = ImeThemePreset.fromName(str(Keys.THEME_PRESET)),
+            allowVerifiedTermuxRawInput = bool(Keys.ALLOW_TERMUX_RAW, true),
+            allowTermuxNoPersonalizedFlag = bool(Keys.ALLOW_TERMUX_NO_PERSONALIZED, true),
+            showTerminalHudInTermux = bool(Keys.SHOW_TERMINAL_HUD, true),
+            forceManualBypassMask = bool(Keys.FORCE_MANUAL_BYPASS, false),
+            activeCloudProvider = CloudProvider.fromName(str(Keys.ACTIVE_CLOUD_PROVIDER)),
+            aiBackendMode = AiBackendMode.fromName(str(Keys.AI_BACKEND_MODE)),
+            allowLocalLoopbackFallback = bool(Keys.ALLOW_LOCAL_LOOPBACK_FALLBACK, true)
+        )
+    }
+
+    fun encode(config: ImeConfig, put: (String, Any) -> Unit) {
+        put(Keys.UNFOLDED_MODE, config.unfoldedLayoutMode.name)
+        put(Keys.FOLDED_MODE, config.foldedLayoutMode.name)
+        put(Keys.SPLIT_LAYOUT_MODE, config.splitLayoutMode.name)
+        put(Keys.SPLIT_GUTTER_DP, config.splitGutterWidthDp)
+        put(Keys.KEY_HEIGHT_SCALE, config.keyHeightScale.name)
+        put(Keys.SHOW_NUMBER_ROW, config.showNumberRow)
+        put(Keys.SHOW_KEY_BORDERS, config.showKeyBorders)
+        put(Keys.SHOW_SECONDARY_HINTS, config.showSecondaryHints)
+        put(Keys.SHOW_TERMINAL_SNIPPET_BAR, config.showTerminalSnippetBar)
+        put(Keys.CUSTOM_SNIPPETS, config.customSnippets.joinToString(ImeConfig.SNIPPET_SEPARATOR))
+        put(Keys.HAPTICS_ENABLED, config.hapticsEnabled)
+        put(Keys.HAPTIC_DURATION_MS, config.hapticDurationMs)
+        put(Keys.KEYPRESS_SOUND_ENABLED, config.keypressSoundEnabled)
+        put(Keys.LONG_PRESS_DELAY_MS, config.longPressDelayMs)
+        put(Keys.SPACEBAR_TRACKPAD, config.spacebarTrackpadEnabled)
+        put(Keys.BACKSPACE_SWIPE_DELETE, config.backspaceSwipeDeleteEnabled)
+        put(Keys.THEME_PRESET, config.themePreset.name)
+        put(Keys.ALLOW_TERMUX_RAW, config.allowVerifiedTermuxRawInput)
+        put(Keys.ALLOW_TERMUX_NO_PERSONALIZED, config.allowTermuxNoPersonalizedFlag)
+        put(Keys.SHOW_TERMINAL_HUD, config.showTerminalHudInTermux)
+        put(Keys.FORCE_MANUAL_BYPASS, config.forceManualBypassMask)
+        put(Keys.ACTIVE_CLOUD_PROVIDER, config.activeCloudProvider.name)
+        put(Keys.AI_BACKEND_MODE, config.aiBackendMode.name)
+        put(Keys.ALLOW_LOCAL_LOOPBACK_FALLBACK, config.allowLocalLoopbackFallback)
+    }
+}
+
+/**
+ * Single reactive preferences store over [IME_PREFS_NAME]. A strong field reference
+ * to the [SharedPreferences.OnSharedPreferenceChangeListener] is held for the
+ * repository lifetime (guarding against WeakHashMap-style GC drops), and every
+ * mutation re-emits [ImeConfig] on [configFlow].
+ */
+class ImePreferencesRepository(context: Context) {
+
+    private val appContext = context.applicationContext ?: context
+    private val prefs: SharedPreferences = appContext.osirisImeSharedPrefs
+
+    private val _config = MutableStateFlow(ImeConfigCodec.decode { key -> prefs.all[key] })
+    val configFlow: StateFlow<ImeConfig> = _config.asStateFlow()
+
+    private val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+        _config.value = ImeConfigCodec.decode { key -> prefs.all[key] }
+    }
+
+    init {
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+    }
+
+    fun close() {
+        prefs.unregisterOnSharedPreferenceChangeListener(listener)
+    }
+
+    private fun write(apply: SharedPreferences.Editor.() -> Unit) {
+        prefs.edit().apply(apply).apply()
+        _config.value = ImeConfigCodec.decode { key -> prefs.all[key] }
+    }
+
+    fun setUnfoldedLayoutMode(mode: ImeLayoutMode) =
+        write { putString(ImeConfigCodec.Keys.UNFOLDED_MODE, mode.name) }
+
+    fun setFoldedLayoutMode(mode: ImeLayoutMode) =
+        write { putString(ImeConfigCodec.Keys.FOLDED_MODE, mode.name) }
+
+    fun setSplitLayoutMode(mode: SplitLayoutMode) =
+        write { putString(ImeConfigCodec.Keys.SPLIT_LAYOUT_MODE, mode.name) }
+
+    fun setSplitGutterWidthDp(dp: Int) = write {
+        putInt(
+            ImeConfigCodec.Keys.SPLIT_GUTTER_DP,
+            dp.coerceIn(ImeConfig.MIN_GUTTER_DP, ImeConfig.MAX_GUTTER_DP)
+        )
+    }
+
+    fun setKeyHeightScale(scale: KeyHeightScale) =
+        write { putString(ImeConfigCodec.Keys.KEY_HEIGHT_SCALE, scale.name) }
+
+    fun setKeyHeightDp(dp: Int) = setKeyHeightScale(
+        when {
+            dp <= KeyHeightScale.COMPACT.dp -> KeyHeightScale.COMPACT
+            dp >= KeyHeightScale.TALL.dp -> KeyHeightScale.TALL
+            else -> KeyHeightScale.NORMAL
         }
-        .map { prefs ->
-            ImeConfig(
-                unfoldedLayoutMode = ImeLayoutMode.fromName(
-                    prefs[Keys.UNFOLDED_MODE],
-                    ImeLayoutMode.SPLIT
-                ),
-                foldedLayoutMode = ImeLayoutMode.fromName(
-                    prefs[Keys.FOLDED_MODE],
-                    ImeLayoutMode.STANDARD
-                ),
-                splitGutterWidthDp = (prefs[Keys.SPLIT_GUTTER_DP]
-                    ?: ImeConfig.DEFAULT_SAMSUNG_SPLIT_GUTTER_DP)
-                    .coerceIn(ImeConfig.MIN_GUTTER_DP, ImeConfig.MAX_GUTTER_DP),
-                keyHeightDp = (prefs[Keys.KEY_HEIGHT_DP]
-                    ?: ImeConfig.DEFAULT_KEY_HEIGHT_DP)
-                    .coerceIn(ImeConfig.MIN_KEY_HEIGHT_DP, ImeConfig.MAX_KEY_HEIGHT_DP),
-                showNumberRow = prefs[Keys.SHOW_NUMBER_ROW] ?: true,
-                showKeyBorders = prefs[Keys.SHOW_KEY_BORDERS] ?: true,
-                showSecondaryHints = prefs[Keys.SHOW_SECONDARY_HINTS] ?: true,
-                hapticsEnabled = prefs[Keys.HAPTICS_ENABLED] ?: true,
-                hapticDurationMs = (prefs[Keys.HAPTIC_DURATION_MS] ?: 12)
-                    .coerceIn(ImeConfig.MIN_HAPTIC_MS, ImeConfig.MAX_HAPTIC_MS),
-                longPressDelayMs = (prefs[Keys.LONG_PRESS_DELAY_MS] ?: 240)
-                    .coerceIn(ImeConfig.MIN_LONG_PRESS_MS, ImeConfig.MAX_LONG_PRESS_MS),
-                spacebarTrackpadEnabled = prefs[Keys.SPACEBAR_TRACKPAD] ?: true,
-                backspaceSwipeDeleteEnabled = prefs[Keys.BACKSPACE_SWIPE_DELETE] ?: true,
-                themePreset = ImeThemePreset.fromName(prefs[Keys.THEME_PRESET]),
-                allowVerifiedTermuxRawInput = prefs[Keys.ALLOW_TERMUX_RAW] ?: true,
-                allowTermuxNoPersonalizedFlag = prefs[Keys.ALLOW_TERMUX_NO_PERSONALIZED] ?: true,
-                showTerminalHudInTermux = prefs[Keys.SHOW_TERMINAL_HUD] ?: true,
-                forceManualBypassMask = prefs[Keys.FORCE_MANUAL_BYPASS] ?: false,
-                activeCloudProvider = CloudProvider.fromName(prefs[Keys.ACTIVE_CLOUD_PROVIDER])
-            )
-        }
+    )
 
-    suspend fun setUnfoldedLayoutMode(mode: ImeLayoutMode) =
-        dataStore.edit { it[Keys.UNFOLDED_MODE] = mode.name }
+    fun setShowNumberRow(enabled: Boolean) =
+        write { putBoolean(ImeConfigCodec.Keys.SHOW_NUMBER_ROW, enabled) }
 
-    suspend fun setFoldedLayoutMode(mode: ImeLayoutMode) =
-        dataStore.edit { it[Keys.FOLDED_MODE] = mode.name }
+    fun setShowKeyBorders(enabled: Boolean) =
+        write { putBoolean(ImeConfigCodec.Keys.SHOW_KEY_BORDERS, enabled) }
 
-    suspend fun setSplitGutterWidthDp(dp: Int) = dataStore.edit {
-        it[Keys.SPLIT_GUTTER_DP] = dp.coerceIn(ImeConfig.MIN_GUTTER_DP, ImeConfig.MAX_GUTTER_DP)
+    fun setShowSecondaryHints(enabled: Boolean) =
+        write { putBoolean(ImeConfigCodec.Keys.SHOW_SECONDARY_HINTS, enabled) }
+
+    fun setShowTerminalSnippetBar(enabled: Boolean) =
+        write { putBoolean(ImeConfigCodec.Keys.SHOW_TERMINAL_SNIPPET_BAR, enabled) }
+
+    fun setCustomSnippets(snippets: List<String>) = write {
+        putString(
+            ImeConfigCodec.Keys.CUSTOM_SNIPPETS,
+            snippets.filter { it.isNotBlank() }.joinToString(ImeConfig.SNIPPET_SEPARATOR)
+        )
     }
 
-    suspend fun setKeyHeightDp(dp: Int) = dataStore.edit {
-        it[Keys.KEY_HEIGHT_DP] = dp.coerceIn(ImeConfig.MIN_KEY_HEIGHT_DP, ImeConfig.MAX_KEY_HEIGHT_DP)
+    fun setHapticsEnabled(enabled: Boolean) =
+        write { putBoolean(ImeConfigCodec.Keys.HAPTICS_ENABLED, enabled) }
+
+    fun setHapticDurationMs(ms: Int) = write {
+        putInt(
+            ImeConfigCodec.Keys.HAPTIC_DURATION_MS,
+            ms.coerceIn(ImeConfig.MIN_HAPTIC_MS, ImeConfig.MAX_HAPTIC_MS)
+        )
     }
 
-    suspend fun setShowNumberRow(enabled: Boolean) =
-        dataStore.edit { it[Keys.SHOW_NUMBER_ROW] = enabled }
+    fun setKeypressSoundEnabled(enabled: Boolean) =
+        write { putBoolean(ImeConfigCodec.Keys.KEYPRESS_SOUND_ENABLED, enabled) }
 
-    suspend fun setShowKeyBorders(enabled: Boolean) =
-        dataStore.edit { it[Keys.SHOW_KEY_BORDERS] = enabled }
-
-    suspend fun setShowSecondaryHints(enabled: Boolean) =
-        dataStore.edit { it[Keys.SHOW_SECONDARY_HINTS] = enabled }
-
-    suspend fun setHapticsEnabled(enabled: Boolean) =
-        dataStore.edit { it[Keys.HAPTICS_ENABLED] = enabled }
-
-    suspend fun setHapticDurationMs(ms: Int) = dataStore.edit {
-        it[Keys.HAPTIC_DURATION_MS] = ms.coerceIn(ImeConfig.MIN_HAPTIC_MS, ImeConfig.MAX_HAPTIC_MS)
+    fun setLongPressDelayMs(ms: Int) = write {
+        putInt(
+            ImeConfigCodec.Keys.LONG_PRESS_DELAY_MS,
+            ms.coerceIn(ImeConfig.MIN_LONG_PRESS_MS, ImeConfig.MAX_LONG_PRESS_MS)
+        )
     }
 
-    suspend fun setLongPressDelayMs(ms: Int) = dataStore.edit {
-        it[Keys.LONG_PRESS_DELAY_MS] = ms.coerceIn(ImeConfig.MIN_LONG_PRESS_MS, ImeConfig.MAX_LONG_PRESS_MS)
-    }
+    fun setSpacebarTrackpadEnabled(enabled: Boolean) =
+        write { putBoolean(ImeConfigCodec.Keys.SPACEBAR_TRACKPAD, enabled) }
 
-    suspend fun setSpacebarTrackpadEnabled(enabled: Boolean) =
-        dataStore.edit { it[Keys.SPACEBAR_TRACKPAD] = enabled }
+    fun setBackspaceSwipeDeleteEnabled(enabled: Boolean) =
+        write { putBoolean(ImeConfigCodec.Keys.BACKSPACE_SWIPE_DELETE, enabled) }
 
-    suspend fun setBackspaceSwipeDeleteEnabled(enabled: Boolean) =
-        dataStore.edit { it[Keys.BACKSPACE_SWIPE_DELETE] = enabled }
+    fun setThemePreset(preset: ImeThemePreset) =
+        write { putString(ImeConfigCodec.Keys.THEME_PRESET, preset.name) }
 
-    suspend fun setThemePreset(preset: ImeThemePreset) =
-        dataStore.edit { it[Keys.THEME_PRESET] = preset.name }
+    fun setAllowVerifiedTermuxRawInput(enabled: Boolean) =
+        write { putBoolean(ImeConfigCodec.Keys.ALLOW_TERMUX_RAW, enabled) }
 
-    suspend fun setAllowVerifiedTermuxRawInput(enabled: Boolean) =
-        dataStore.edit { it[Keys.ALLOW_TERMUX_RAW] = enabled }
+    fun setAllowTermuxNoPersonalizedFlag(enabled: Boolean) =
+        write { putBoolean(ImeConfigCodec.Keys.ALLOW_TERMUX_NO_PERSONALIZED, enabled) }
 
-    suspend fun setAllowTermuxNoPersonalizedFlag(enabled: Boolean) =
-        dataStore.edit { it[Keys.ALLOW_TERMUX_NO_PERSONALIZED] = enabled }
+    fun setShowTerminalHudInTermux(enabled: Boolean) =
+        write { putBoolean(ImeConfigCodec.Keys.SHOW_TERMINAL_HUD, enabled) }
 
-    suspend fun setShowTerminalHudInTermux(enabled: Boolean) =
-        dataStore.edit { it[Keys.SHOW_TERMINAL_HUD] = enabled }
+    fun setForceManualBypassMask(enabled: Boolean) =
+        write { putBoolean(ImeConfigCodec.Keys.FORCE_MANUAL_BYPASS, enabled) }
 
-    suspend fun setForceManualBypassMask(enabled: Boolean) =
-        dataStore.edit { it[Keys.FORCE_MANUAL_BYPASS] = enabled }
+    fun setActiveCloudProvider(provider: CloudProvider) =
+        write { putString(ImeConfigCodec.Keys.ACTIVE_CLOUD_PROVIDER, provider.name) }
 
-    suspend fun setActiveCloudProvider(provider: CloudProvider) =
-        dataStore.edit { it[Keys.ACTIVE_CLOUD_PROVIDER] = provider.name }
+    fun setAiBackendMode(mode: AiBackendMode) =
+        write { putString(ImeConfigCodec.Keys.AI_BACKEND_MODE, mode.name) }
 
-    suspend fun resetToFold8Defaults() = dataStore.edit { it.clear() }
+    fun setAllowLocalLoopbackFallback(enabled: Boolean) =
+        write { putBoolean(ImeConfigCodec.Keys.ALLOW_LOCAL_LOOPBACK_FALLBACK, enabled) }
+
+    fun resetToFold8Defaults() = write { clear() }
 }

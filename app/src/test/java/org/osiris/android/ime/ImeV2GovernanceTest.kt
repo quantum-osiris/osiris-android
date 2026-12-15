@@ -322,4 +322,75 @@ class ImeV2GovernanceTest {
         assertTrue(names.contains("CLOUD_FRONTIER_HTTPS"))
         assertEquals(4, names.size)
     }
+
+    // ---------------------------------------------------------------
+    // Phase-5: raw inputType mask-class fail-closed coverage
+    // (TYPE_MASK_CLASS 0x0F / TYPE_MASK_VARIATION 0xFF0)
+    // ---------------------------------------------------------------
+
+    @Test
+    fun textPasswordMask_0x81_failsClosed() {
+        val d = PrivacyInputFilter.evaluateRaw(
+            hasEditorInfo = true,
+            packageName = "com.example.app",
+            inputType = 0x81, // TYPE_CLASS_TEXT | TYPE_TEXT_VARIATION_PASSWORD
+            imeOptions = 0
+        )
+        assertTrue(d.bypass)
+        assertEquals(BypassReason.TEXT_PASSWORD_VARIATION, d.reason)
+        assertFalse(d.aiAndLoopbackAllowed)
+    }
+
+    @Test
+    fun visiblePasswordMask_0x91_failsClosed() {
+        val d = PrivacyInputFilter.evaluateRaw(
+            hasEditorInfo = true,
+            packageName = "com.example.app",
+            inputType = 0x91, // TYPE_CLASS_TEXT | TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+            imeOptions = 0
+        )
+        assertTrue(d.bypass)
+        assertEquals(BypassReason.TEXT_PASSWORD_VARIATION, d.reason)
+    }
+
+    @Test
+    fun webPasswordMask_0xE1_failsClosed() {
+        val d = PrivacyInputFilter.evaluateRaw(
+            hasEditorInfo = true,
+            packageName = "com.example.app",
+            inputType = 0xE1, // TYPE_CLASS_TEXT | TYPE_TEXT_VARIATION_WEB_PASSWORD
+            imeOptions = 0
+        )
+        assertTrue(d.bypass)
+        assertEquals(BypassReason.TEXT_PASSWORD_VARIATION, d.reason)
+    }
+
+    @Test
+    fun numberPasswordMask_0x12_failsClosed() {
+        val d = PrivacyInputFilter.evaluateRaw(
+            hasEditorInfo = true,
+            packageName = "com.example.app",
+            inputType = 0x12, // TYPE_CLASS_NUMBER | TYPE_NUMBER_VARIATION_PASSWORD
+            imeOptions = 0
+        )
+        assertTrue(d.bypass)
+        assertEquals(BypassReason.NUMBER_PASSWORD_VARIATION, d.reason)
+    }
+
+    @Test
+    fun verifiedTermuxTypeNullAllowsExplicitEnhanceGesture() {
+        // com.termux reports inputType == TYPE_NULL (0): fail-open for the operator
+        // ✨ Enhance tap only when the host is the verified sovereign terminal.
+        val d = PrivacyInputFilter.evaluateRaw(
+            hasEditorInfo = true,
+            packageName = "com.termux",
+            inputType = InputType.TYPE_NULL,
+            imeOptions = 0,
+            isVerifiedSovereignTerminalHost = true,
+            policy = defaultPolicy
+        )
+        assertFalse(d.bypass)
+        assertEquals(SurfaceTrust.SOVEREIGN_LOCAL_TERMINAL, d.surfaceTrust)
+        assertTrue(d.aiAndLoopbackAllowed)
+    }
 }

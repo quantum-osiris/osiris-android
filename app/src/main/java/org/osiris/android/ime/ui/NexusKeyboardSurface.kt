@@ -9,6 +9,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -60,6 +62,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -70,8 +74,11 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withTimeoutOrNull
+import org.osiris.android.ime.ai.AospLexicon
 import org.osiris.android.ime.clipboard.EncryptedClipboardRepository
 import org.osiris.android.ime.clipboard.NexusClipboardDrawer
+import org.osiris.android.ime.context.KeyboardContextClassifier
+import org.osiris.android.ime.context.KeyboardContextKind
 import org.osiris.android.ime.hud.DualSubstrateHudController
 import org.osiris.android.ime.hud.DualSubstrateTerminalHudStrip
 import org.osiris.android.ime.prefs.ImeConfig
@@ -103,7 +110,8 @@ enum class KeyRole {
     PAGE_SWITCH,
     SPACE,
     ENTER,
-    PUNCTUATION
+    PUNCTUATION,
+    SPACER
 }
 
 data class KeySpec(
@@ -235,10 +243,34 @@ fun NexusKeyboardSurface(
         config.foldedLayoutMode
     }
 
+    // Phase-2.1: floating window or narrow screen (<600dp) always forces UNIFIED.
+    val screenWidthDp = LocalConfiguration.current.screenWidthDp
+    val contextKind = KeyboardContextClassifier.classify(privacyDecision.targetPackage)
+    val effectiveLayout = KeyboardLayoutModel.effectiveLayout(
+        splitMode = config.splitLayoutMode,
+        isWidePosture = isUnfoldedWidePosture,
+        isFloating = activeMode == ImeLayoutMode.FLOATING,
+        screenWidthDp = screenWidthDp
+    )
+
+    val context = LocalContext.current
+    val lexicon = remember { AospLexicon.loadFromAssets(context) }
+    var composingPrefix by remember { mutableStateOf("") }
+    var prevWord by remember { mutableStateOf("") }
+    LaunchedEffect(Unit) {
+        while (isActive) {
+            val before = inputConnectionProvider()
+                ?.getTextBeforeCursor(64, 0)?.toString().orEmpty()
+            composingPrefix = Regex("[A-Za-z']+$").find(before)?.value.orEmpty()
+            prevWord = Regex("[A-Za-z']+").findAll(before).lastOrNull()?.value.orEmpty()
+            delay(250L)
+        }
+    }
+
     var shiftState by remember { mutableStateOf(ShiftState.LOWER) }
     var keyPage by remember { mutableStateOf(KeyPage.ALPHA) }
     var lastShiftTapMs by remember { mutableStateOf(0L) }
-    var showToolDrawer by remember { mutableStateOf(false) }
+    var showToolDrawer by remember { mutableStateOf(true) }
     var showClipboardDrawer by remember { mutableStateOf(false) }
 
     LaunchedEffect(privacyDecision.bypass) {
@@ -261,6 +293,7 @@ fun NexusKeyboardSurface(
 
     val handleKeyTap: (KeySpec, Boolean) -> Unit = { spec, isLongPress ->
         when (spec.role) {
+            KeyRole.SPACER -> Unit
             KeyRole.SHIFT -> {
                 listener.onHapticTick()
                 val now = System.currentTimeMillis()
@@ -410,12 +443,29 @@ fun NexusKeyboardSurface(
             }
         )
 
-        AnimatedVisibility(visible = showToolDrawer) {
-            QuickSymbolUtilityDrawer(
+        AnimatedVisibility(visible = showToolDrawer && !privacyDecision.bypass) {
+            ContextRibbonStrip(
                 palette = palette,
+                contextKind = contextKind,
+                config = config,
+                lexicon = lexicon,
+                composingPrefix = composingPrefix,
+                prevWord = prevWord,
                 onInsertToken = { token ->
+                    // Phase-3.3: snippets commit via commitText() WITHOUT trailing '\n'
                     listener.onHapticTick()
                     listener.onCommitText(token)
+                },
+                onInsertCompletion = { prefix, word ->
+                    listener.onHapticTick()
+                    val ic = inputConnectionProvider()
+                    ic?.beginBatchEdit()
+                    try {
+                        if (prefix.isNotEmpty()) ic?.deleteSurroundingText(prefix.length, 0)
+                        ic?.commitText(word, 1)
+                    } finally {
+                        ic?.endBatchEdit()
+                    }
                 }
             )
         }
@@ -424,7 +474,6 @@ fun NexusKeyboardSurface(
             DualSubstrateTerminalHudStrip(
                 controller = hudController,
                 privacyDecision = privacyDecision,
-                showTerminalMacros = isTermuxHost || manualHudToggle,
                 palette = palette,
                 inputConnectionProvider = inputConnectionProvider
             )
@@ -450,19 +499,9 @@ fun NexusKeyboardSurface(
                 }
             )
         } else {
-            when (activeMode) {
-                ImeLayoutMode.SPLIT -> {
-                    SamsungSplitKeyMatrix(
-                        config = config,
-                        palette = palette,
-                        shiftState = shiftState,
-                        keyPage = keyPage,
-                        onKeyTap = handleKeyTap,
-                        listener = listener
-                    )
-                }
-
-                ImeLayoutMode.ONE_HANDED_LEFT, ImeLayoutMode.ONE_HANDED_RIGHT -> {
+            when {
+                activeMode == ImeLayoutMode.ONE_HANDED_LEFT ||
+                    activeMode == ImeLayoutMode.ONE_HANDED_RIGHT -> {
                     val dockedRight = activeMode == ImeLayoutMode.ONE_HANDED_RIGHT
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -482,6 +521,7 @@ fun NexusKeyboardSurface(
                                 palette = palette,
                                 shiftState = shiftState,
                                 keyPage = keyPage,
+                                terminalContext = contextKind == KeyboardContextKind.TERMINAL,
                                 onKeyTap = handleKeyTap,
                                 listener = listener
                             )
@@ -497,12 +537,25 @@ fun NexusKeyboardSurface(
                     }
                 }
 
-                ImeLayoutMode.STANDARD, ImeLayoutMode.FLOATING -> {
+                effectiveLayout == EffectiveLayout.SPLIT -> {
+                    SamsungSplitKeyMatrix(
+                        config = config,
+                        palette = palette,
+                        shiftState = shiftState,
+                        keyPage = keyPage,
+                        terminalContext = contextKind == KeyboardContextKind.TERMINAL,
+                        onKeyTap = handleKeyTap,
+                        listener = listener
+                    )
+                }
+
+                else -> {
                     StandardStaggeredKeyMatrix(
                         config = config,
                         palette = palette,
                         shiftState = shiftState,
                         keyPage = keyPage,
+                        terminalContext = contextKind == KeyboardContextKind.TERMINAL,
                         onKeyTap = handleKeyTap,
                         listener = listener
                     )
@@ -652,37 +705,82 @@ private fun RibbonIconBtn(
     }
 }
 
+/**
+ * Phase-3 context-aware ribbon: TERMINAL contexts get the 1-row scrollable
+ * shell snippet strip (inserted without a trailing newline); PROSE contexts
+ * get a clean 3-slot AOSP unigram/bigram completion bar. The broken hardcoded
+ * `/legit list`, `/status`, `/audit`, `~/src/`, and `dna::}{::lang` chips are gone.
+ */
 @Composable
-private fun QuickSymbolUtilityDrawer(
+private fun ContextRibbonStrip(
     palette: ImeThemePalette,
-    onInsertToken: (String) -> Unit
+    contextKind: KeyboardContextKind,
+    config: ImeConfig,
+    lexicon: AospLexicon?,
+    composingPrefix: String,
+    prevWord: String,
+    onInsertToken: (String) -> Unit,
+    onInsertCompletion: (String, String) -> Unit
 ) {
-    val tokens = listOf(
-        "dna::}{::lang", "|", "&&", "||", "->", "::", "~/src/", "127.0.0.1", "`", "\"\""
-    )
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .background(palette.ribbonBackground)
+            .horizontalScroll(rememberScrollState())
             .padding(horizontal = 8.dp, vertical = 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        tokens.forEach { tok ->
-            Surface(
-                shape = RoundedCornerShape(8.dp),
-                color = palette.modifierKeyContainer,
-                border = BorderStroke(1.dp, palette.keyBorder),
-                modifier = Modifier.clickable { onInsertToken(tok) }
-            ) {
+        if (contextKind == KeyboardContextKind.TERMINAL && config.showTerminalSnippetBar) {
+            val snippets = KeyboardContextClassifier.TERMINAL_SNIPPETS + config.customSnippets
+            snippets.forEach { snippet ->
+                RibbonChip(palette = palette, text = snippet, mono = true) {
+                    onInsertToken(snippet)
+                }
+            }
+        } else if (contextKind == KeyboardContextKind.PROSE) {
+            val suggestions = if (lexicon != null) {
+                val byPrefix = lexicon.completions(composingPrefix, 3)
+                if (byPrefix.isNotEmpty()) byPrefix else lexicon.nextWordSuggestions(prevWord, 3)
+            } else {
+                emptyList()
+            }
+            if (suggestions.isEmpty()) {
                 Text(
-                    text = tok,
-                    color = palette.keyLabelPrimary,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 11.sp,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    text = "AOSP lexicon ready — type to get completions",
+                    color = palette.keyLabelSecondary,
+                    fontSize = 11.sp
                 )
             }
+            suggestions.forEach { word ->
+                RibbonChip(palette = palette, text = word, mono = false) {
+                    onInsertCompletion(composingPrefix, word)
+                }
+            }
         }
+    }
+}
+
+@Composable
+private fun RibbonChip(
+    palette: ImeThemePalette,
+    text: String,
+    mono: Boolean,
+    onClick: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = palette.modifierKeyContainer,
+        border = BorderStroke(1.dp, palette.keyBorder),
+        modifier = Modifier.clickable(onClick = onClick)
+    ) {
+        Text(
+            text = text,
+            color = palette.keyLabelPrimary,
+            fontFamily = if (mono) FontFamily.Monospace else FontFamily.Default,
+            fontSize = 11.sp,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+        )
     }
 }
 
@@ -692,39 +790,54 @@ private fun SamsungSplitKeyMatrix(
     palette: ImeThemePalette,
     shiftState: ShiftState,
     keyPage: KeyPage,
+    terminalContext: Boolean,
     onKeyTap: (KeySpec, Boolean) -> Unit,
     listener: KeyboardActionListener
 ) {
     val rowHeight = config.keyHeightDp.dp
     val gutterWidth = config.splitGutterWidthDp.dp
 
-    val (r2L, r2R) = when (keyPage) {
-        KeyPage.ALPHA -> SamsungFoldKeyMaps.alphaRow2Left to SamsungFoldKeyMaps.alphaRow2Right
-        KeyPage.SYMBOLS_PRIMARY -> SamsungFoldKeyMaps.sym1Row2Left to SamsungFoldKeyMaps.sym1Row2Right
-        KeyPage.SYMBOLS_SECONDARY -> SamsungFoldKeyMaps.sym2Row2Left to SamsungFoldKeyMaps.sym2Row2Right
+    val (leftRows, rightRows) = if (keyPage == KeyPage.ALPHA) {
+        // Phase-2.3 exact split geometry from the pure layout model (5.0f per pane row)
+        KeyboardLayoutModel.splitPanes(config.showNumberRow, terminalContext)
+    } else {
+        // Symbol pages keep the legacy per-page maps, zipped into pane rows.
+        val (r2L, r2R) = when (keyPage) {
+            KeyPage.ALPHA -> SamsungFoldKeyMaps.alphaRow2Left to SamsungFoldKeyMaps.alphaRow2Right
+            KeyPage.SYMBOLS_PRIMARY -> SamsungFoldKeyMaps.sym1Row2Left to SamsungFoldKeyMaps.sym1Row2Right
+            KeyPage.SYMBOLS_SECONDARY -> SamsungFoldKeyMaps.sym2Row2Left to SamsungFoldKeyMaps.sym2Row2Right
+        }
+        val (r3L, r3R) = when (keyPage) {
+            KeyPage.ALPHA -> SamsungFoldKeyMaps.alphaRow3Left to SamsungFoldKeyMaps.alphaRow3Right
+            KeyPage.SYMBOLS_PRIMARY -> SamsungFoldKeyMaps.sym1Row3Left to SamsungFoldKeyMaps.sym1Row3Right
+            KeyPage.SYMBOLS_SECONDARY -> SamsungFoldKeyMaps.sym2Row3Left to SamsungFoldKeyMaps.sym2Row3Right
+        }
+        val (r4L, r4R) = when (keyPage) {
+            KeyPage.ALPHA -> SamsungFoldKeyMaps.alphaRow4Left to SamsungFoldKeyMaps.alphaRow4Right
+            KeyPage.SYMBOLS_PRIMARY -> SamsungFoldKeyMaps.sym1Row4Left to SamsungFoldKeyMaps.sym1Row4Right
+            KeyPage.SYMBOLS_SECONDARY -> SamsungFoldKeyMaps.sym2Row4Left to SamsungFoldKeyMaps.sym2Row4Right
+        }
+        val pageSwitchLabel = "ABC"
+        val row5Left = listOf(
+            KeySpec(pageSwitchLabel, weight = 1.15f, role = KeyRole.PAGE_SWITCH),
+            KeySpec(",", "/", weight = 0.95f, role = KeyRole.PUNCTUATION),
+            KeySpec("EN(US)", weight = 2.90f, role = KeyRole.SPACE)
+        )
+        val row5Right = listOf(
+            KeySpec("EN(US)", weight = 2.90f, role = KeyRole.SPACE),
+            KeySpec(".", "?", weight = 0.95f, role = KeyRole.PUNCTUATION),
+            KeySpec("↵", weight = 1.35f, role = KeyRole.ENTER)
+        )
+        val left = mutableListOf<List<KeySpec>>()
+        val right = mutableListOf<List<KeySpec>>()
+        if (config.showNumberRow) {
+            left += SamsungFoldKeyMaps.numberLeft
+            right += SamsungFoldKeyMaps.numberRight
+        }
+        left += listOf(r2L, r3L, r4L, row5Left)
+        right += listOf(r2R, r3R, r4R, row5Right)
+        left to right
     }
-    val (r3L, r3R) = when (keyPage) {
-        KeyPage.ALPHA -> SamsungFoldKeyMaps.alphaRow3Left to SamsungFoldKeyMaps.alphaRow3Right
-        KeyPage.SYMBOLS_PRIMARY -> SamsungFoldKeyMaps.sym1Row3Left to SamsungFoldKeyMaps.sym1Row3Right
-        KeyPage.SYMBOLS_SECONDARY -> SamsungFoldKeyMaps.sym2Row3Left to SamsungFoldKeyMaps.sym2Row3Right
-    }
-    val (r4L, r4R) = when (keyPage) {
-        KeyPage.ALPHA -> SamsungFoldKeyMaps.alphaRow4Left to SamsungFoldKeyMaps.alphaRow4Right
-        KeyPage.SYMBOLS_PRIMARY -> SamsungFoldKeyMaps.sym1Row4Left to SamsungFoldKeyMaps.sym1Row4Right
-        KeyPage.SYMBOLS_SECONDARY -> SamsungFoldKeyMaps.sym2Row4Left to SamsungFoldKeyMaps.sym2Row4Right
-    }
-
-    val pageSwitchLabel = if (keyPage == KeyPage.ALPHA) "!#1" else "ABC"
-    val row5Left = listOf(
-        KeySpec(pageSwitchLabel, weight = 1.15f, role = KeyRole.PAGE_SWITCH),
-        KeySpec(",", "/", weight = 0.95f, role = KeyRole.PUNCTUATION),
-        KeySpec("EN(US)", weight = 2.90f, role = KeyRole.SPACE)
-    )
-    val row5Right = listOf(
-        KeySpec("EN(US)", weight = 2.90f, role = KeyRole.SPACE),
-        KeySpec(".", "?", weight = 0.95f, role = KeyRole.PUNCTUATION),
-        KeySpec("↵", weight = 1.35f, role = KeyRole.ENTER)
-    )
 
     Column(
         modifier = Modifier
@@ -732,62 +845,15 @@ private fun SamsungSplitKeyMatrix(
             .padding(horizontal = 6.dp, vertical = 5.dp),
         verticalArrangement = Arrangement.spacedBy(5.dp)
     ) {
-        if (config.showNumberRow) {
+        leftRows.forEachIndexed { index, lrow ->
+            val isNumberRow = index == 0 && config.showNumberRow
+            val h = if (isNumberRow) (rowHeight * 0.88f) else rowHeight
             SplitRowContainer(gutterWidth = gutterWidth, leftContent = {
-                RenderKeyGroup(
-                    keys = SamsungFoldKeyMaps.numberLeft,
-                    rowHeight = (rowHeight * 0.88f),
-                    config = config,
-                    palette = palette,
-                    shiftState = shiftState,
-                    keyPage = keyPage,
-                    onKeyTap = onKeyTap,
-                    listener = listener
-                )
+                RenderKeyGroup(lrow, h, config, palette, shiftState, keyPage, onKeyTap, listener)
             }, rightContent = {
-                RenderKeyGroup(
-                    keys = SamsungFoldKeyMaps.numberRight,
-                    rowHeight = (rowHeight * 0.88f),
-                    config = config,
-                    palette = palette,
-                    shiftState = shiftState,
-                    keyPage = keyPage,
-                    onKeyTap = onKeyTap,
-                    listener = listener
-                )
+                RenderKeyGroup(rightRows[index], h, config, palette, shiftState, keyPage, onKeyTap, listener)
             })
         }
-
-        SplitRowContainer(gutterWidth = gutterWidth, leftContent = {
-            RenderKeyGroup(r2L, rowHeight, config, palette, shiftState, keyPage, onKeyTap, listener)
-        }, rightContent = {
-            RenderKeyGroup(r2R, rowHeight, config, palette, shiftState, keyPage, onKeyTap, listener)
-        })
-
-        val applyAlphaStagger = keyPage == KeyPage.ALPHA
-        SplitRowContainer(gutterWidth = gutterWidth, leftContent = {
-            if (applyAlphaStagger) {
-                Spacer(Modifier.weight(0.45f))
-            }
-            RenderKeyGroup(r3L, rowHeight, config, palette, shiftState, keyPage, onKeyTap, listener)
-        }, rightContent = {
-            RenderKeyGroup(r3R, rowHeight, config, palette, shiftState, keyPage, onKeyTap, listener)
-            if (applyAlphaStagger) {
-                Spacer(Modifier.weight(0.55f))
-            }
-        })
-
-        SplitRowContainer(gutterWidth = gutterWidth, leftContent = {
-            RenderKeyGroup(r4L, rowHeight, config, palette, shiftState, keyPage, onKeyTap, listener)
-        }, rightContent = {
-            RenderKeyGroup(r4R, rowHeight, config, palette, shiftState, keyPage, onKeyTap, listener)
-        })
-
-        SplitRowContainer(gutterWidth = gutterWidth, leftContent = {
-            RenderKeyGroup(row5Left, rowHeight, config, palette, shiftState, keyPage, onKeyTap, listener)
-        }, rightContent = {
-            RenderKeyGroup(row5Right, rowHeight, config, palette, shiftState, keyPage, onKeyTap, listener)
-        })
     }
 }
 
@@ -797,33 +863,45 @@ private fun StandardStaggeredKeyMatrix(
     palette: ImeThemePalette,
     shiftState: ShiftState,
     keyPage: KeyPage,
+    terminalContext: Boolean,
     onKeyTap: (KeySpec, Boolean) -> Unit,
     listener: KeyboardActionListener
 ) {
     val rowHeight = config.keyHeightDp.dp
-    val r2 = when (keyPage) {
-        KeyPage.ALPHA -> SamsungFoldKeyMaps.alphaRow2Left + SamsungFoldKeyMaps.alphaRow2Right
-        KeyPage.SYMBOLS_PRIMARY -> SamsungFoldKeyMaps.sym1Row2Left + SamsungFoldKeyMaps.sym1Row2Right
-        KeyPage.SYMBOLS_SECONDARY -> SamsungFoldKeyMaps.sym2Row2Left + SamsungFoldKeyMaps.sym2Row2Right
+
+    val rows = if (keyPage == KeyPage.ALPHA) {
+        // Phase-2.2 exact unified geometry from the pure layout model (10.0f per row)
+        KeyboardLayoutModel.unifiedRows(config.showNumberRow, terminalContext)
+    } else {
+        val r2 = when (keyPage) {
+            KeyPage.ALPHA -> SamsungFoldKeyMaps.alphaRow2Left + SamsungFoldKeyMaps.alphaRow2Right
+            KeyPage.SYMBOLS_PRIMARY -> SamsungFoldKeyMaps.sym1Row2Left + SamsungFoldKeyMaps.sym1Row2Right
+            KeyPage.SYMBOLS_SECONDARY -> SamsungFoldKeyMaps.sym2Row2Left + SamsungFoldKeyMaps.sym2Row2Right
+        }
+        val r3 = when (keyPage) {
+            KeyPage.ALPHA -> SamsungFoldKeyMaps.alphaRow3Left + SamsungFoldKeyMaps.alphaRow3Right
+            KeyPage.SYMBOLS_PRIMARY -> SamsungFoldKeyMaps.sym1Row3Left + SamsungFoldKeyMaps.sym1Row3Right
+            KeyPage.SYMBOLS_SECONDARY -> SamsungFoldKeyMaps.sym2Row3Left + SamsungFoldKeyMaps.sym2Row3Right
+        }
+        val r4 = when (keyPage) {
+            KeyPage.ALPHA -> SamsungFoldKeyMaps.alphaRow4Left + SamsungFoldKeyMaps.alphaRow4Right
+            KeyPage.SYMBOLS_PRIMARY -> SamsungFoldKeyMaps.sym1Row4Left + SamsungFoldKeyMaps.sym1Row4Right
+            KeyPage.SYMBOLS_SECONDARY -> SamsungFoldKeyMaps.sym2Row4Left + SamsungFoldKeyMaps.sym2Row4Right
+        }
+        val r5 = listOf(
+            KeySpec("ABC", weight = 1.35f, role = KeyRole.PAGE_SWITCH),
+            KeySpec(",", "/", weight = 1.0f, role = KeyRole.PUNCTUATION),
+            KeySpec("OSIRIS • EN(US)", weight = 4.9f, role = KeyRole.SPACE),
+            KeySpec(".", "?", weight = 1.0f, role = KeyRole.PUNCTUATION),
+            KeySpec("↵", weight = 1.45f, role = KeyRole.ENTER)
+        )
+        val number = if (config.showNumberRow) {
+            SamsungFoldKeyMaps.numberLeft + SamsungFoldKeyMaps.numberRight
+        } else {
+            null
+        }
+        listOfNotNull(number, r2, r3, r4, r5)
     }
-    val r3 = when (keyPage) {
-        KeyPage.ALPHA -> SamsungFoldKeyMaps.alphaRow3Left + SamsungFoldKeyMaps.alphaRow3Right
-        KeyPage.SYMBOLS_PRIMARY -> SamsungFoldKeyMaps.sym1Row3Left + SamsungFoldKeyMaps.sym1Row3Right
-        KeyPage.SYMBOLS_SECONDARY -> SamsungFoldKeyMaps.sym2Row3Left + SamsungFoldKeyMaps.sym2Row3Right
-    }
-    val r4 = when (keyPage) {
-        KeyPage.ALPHA -> SamsungFoldKeyMaps.alphaRow4Left + SamsungFoldKeyMaps.alphaRow4Right
-        KeyPage.SYMBOLS_PRIMARY -> SamsungFoldKeyMaps.sym1Row4Left + SamsungFoldKeyMaps.sym1Row4Right
-        KeyPage.SYMBOLS_SECONDARY -> SamsungFoldKeyMaps.sym2Row4Left + SamsungFoldKeyMaps.sym2Row4Right
-    }
-    val pageSwitchLabel = if (keyPage == KeyPage.ALPHA) "!#1" else "ABC"
-    val r5 = listOf(
-        KeySpec(pageSwitchLabel, weight = 1.35f, role = KeyRole.PAGE_SWITCH),
-        KeySpec(",", "/", weight = 1.0f, role = KeyRole.PUNCTUATION),
-        KeySpec("OSIRIS • EN(US)", weight = 4.9f, role = KeyRole.SPACE),
-        KeySpec(".", "?", weight = 1.0f, role = KeyRole.PUNCTUATION),
-        KeySpec("↵", weight = 1.45f, role = KeyRole.ENTER)
-    )
 
     Column(
         modifier = Modifier
@@ -831,40 +909,15 @@ private fun StandardStaggeredKeyMatrix(
             .padding(horizontal = 4.dp, vertical = 5.dp),
         verticalArrangement = Arrangement.spacedBy(5.dp)
     ) {
-        if (config.showNumberRow) {
+        rows.forEachIndexed { index, row ->
+            val isNumberRow = index == 0 && config.showNumberRow
+            val h = if (isNumberRow) (rowHeight * 0.86f) else rowHeight
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                RenderKeyGroup(
-                    keys = SamsungFoldKeyMaps.numberLeft + SamsungFoldKeyMaps.numberRight,
-                    rowHeight = (rowHeight * 0.86f),
-                    config = config,
-                    palette = palette,
-                    shiftState = shiftState,
-                    keyPage = keyPage,
-                    onKeyTap = onKeyTap,
-                    listener = listener
-                )
+                RenderKeyGroup(row, h, config, palette, shiftState, keyPage, onKeyTap, listener)
             }
-        }
-
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            RenderKeyGroup(r2, rowHeight, config, palette, shiftState, keyPage, onKeyTap, listener)
-        }
-
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            if (keyPage == KeyPage.ALPHA) Spacer(Modifier.weight(0.5f))
-            RenderKeyGroup(r3, rowHeight, config, palette, shiftState, keyPage, onKeyTap, listener)
-            if (keyPage == KeyPage.ALPHA) Spacer(Modifier.weight(0.5f))
-        }
-
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            RenderKeyGroup(r4, rowHeight, config, palette, shiftState, keyPage, onKeyTap, listener)
-        }
-
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            RenderKeyGroup(r5, rowHeight, config, palette, shiftState, keyPage, onKeyTap, listener)
         }
     }
 }
@@ -907,12 +960,15 @@ private fun RowScope.RenderKeyGroup(
     listener: KeyboardActionListener
 ) {
     keys.forEach { spec ->
-        val modifier = Modifier
-            .weight(spec.weight)
-            .height(rowHeight)
-
         when (spec.role) {
-            KeyRole.SPACE -> SpacebarTrackpadKey(
+            KeyRole.SPACER -> Spacer(Modifier.weight(spec.weight))
+            else -> {
+                val modifier = Modifier
+                    .weight(spec.weight)
+                    .height(rowHeight)
+                when (spec.role) {
+                    KeyRole.SPACER -> Unit
+                    KeyRole.SPACE -> SpacebarTrackpadKey(
                 spec = spec,
                 modifier = modifier,
                 config = config,
@@ -947,6 +1003,8 @@ private fun RowScope.RenderKeyGroup(
                 keyPage = keyPage,
                 onKeyTap = onKeyTap
             )
+                }
+            }
         }
     }
 }

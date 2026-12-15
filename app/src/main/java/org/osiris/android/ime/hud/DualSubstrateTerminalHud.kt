@@ -48,6 +48,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import org.osiris.android.ime.ai.AiBackendRouter
 import org.osiris.android.ime.ai.EnhanceIntent
 import org.osiris.android.ime.ai.LiteRtAutoEnhanceEngine
 import org.osiris.android.ime.ai.LocalModelStatus
@@ -60,6 +61,7 @@ import org.osiris.android.ime.cloud.CloudProvider
 import org.osiris.android.ime.cloud.SovereignApiKeyVault
 import org.osiris.android.ime.governance.Sys021ReceiptLedger
 import org.osiris.android.ime.governance.Sys021TextSanitizer
+import org.osiris.android.ime.prefs.AiBackendMode
 import org.osiris.android.ime.prefs.ImeThemePalette
 import org.osiris.android.ime.privacy.PrivacyDecision
 
@@ -92,7 +94,9 @@ class DualSubstrateHudController(
     private val receiptLedger: Sys021ReceiptLedger,
     private val cloudClient: CloudFrontierClient,
     private val apiKeyVault: SovereignApiKeyVault,
-    private val activeProviderSupplier: () -> CloudProvider
+    private val activeProviderSupplier: () -> CloudProvider,
+    private val backendModeSupplier: () -> AiBackendMode,
+    private val allowLocalFallbackSupplier: () -> Boolean
 ) {
     private val _state = MutableStateFlow(HudUiState())
     val state: StateFlow<HudUiState> = _state.asStateFlow()
@@ -129,33 +133,6 @@ class DualSubstrateHudController(
             val all = EnhanceIntent.entries
             val next = all[(cur.selectedIntent.ordinal + 1) % all.size]
             cur.copy(selectedIntent = next)
-        }
-    }
-
-    fun stageTerminalSlashMacro(macroText: String, privacyDecision: PrivacyDecision) {
-        if (privacyDecision.bypass || !privacyDecision.aiAndLoopbackAllowed) return
-        val receipt = receiptLedger.mintReceipt(
-            surfaceTrust = privacyDecision.surfaceTrust,
-            targetPackage = privacyDecision.targetPackage,
-            selectionStart = 0,
-            selectionEnd = 0,
-            mode = "terminal_macro",
-            sanitizedPayloadText = macroText
-        )
-        _state.update {
-            it.copy(
-                errorBanner = null,
-                activeDiff = ReviewedDiffProposal(
-                    originalText = "",
-                    proposedText = macroText,
-                    selectionStart = 0,
-                    selectionEnd = 0,
-                    hadExplicitSelection = false,
-                    isStreaming = false,
-                    sourceBadge = "SOVEREIGN_MACRO",
-                    receiptHashPrefix = receipt.eventHash.take(12)
-                )
-            )
         }
     }
 
@@ -266,6 +243,14 @@ class DualSubstrateHudController(
                 when (target) {
                     SubstrateTarget.ALPHA_ON_DEVICE -> {
                         val modelStatus = liteRtEngine.ensureLoaded()
+                        val routing = AiBackendRouter.route(
+                            mode = backendModeSupplier(),
+                            litertlmReady = modelStatus.ready,
+                            accelerator = modelStatus.accelerator,
+                            allowLocalLoopbackFallback = allowLocalFallbackSupplier(),
+                            loopbackReachable = _state.value.health.alphaHud8765Listening,
+                            cloudKeySealed = apiKeyVault.hasKey(activeProviderSupplier())
+                        )
                         if (modelStatus.ready) {
                             _state.update {
                                 it.copy(
@@ -278,7 +263,7 @@ class DualSubstrateHudController(
                                         selectionEnd = maxSel,
                                         hadExplicitSelection = hasSelection,
                                         isStreaming = true,
-                                        sourceBadge = modelStatus.accelerator.name,
+                                        sourceBadge = routing.provenanceBadge,
                                         receiptHashPrefix = receipt.eventHash.take(12)
                                     )
                                 )
@@ -309,7 +294,7 @@ class DualSubstrateHudController(
                                         selectionEnd = maxSel,
                                         hadExplicitSelection = hasSelection,
                                         isStreaming = false,
-                                        sourceBadge = "α:8765 FALLBACK",
+                                        sourceBadge = "${routing.provenanceBadge} → α:8765",
                                         receiptHashPrefix = receipt.eventHash.take(12)
                                     )
                                 )
@@ -341,17 +326,27 @@ class DualSubstrateHudController(
                     }
 
                     SubstrateTarget.BETA_WORKSTATION_8790 -> {
-                        val steps = dispatcher.dispatchBeta8790BoundedAdvance(
-                            seedPrompt = sanitized,
-                            requestedSteps = 1
-                        ) { receipt }
-                        val single = steps.last()
+                        // ACT-03: "enhance" is a single signed /v1/enhance round-trip;
+                        // "advance" runs the bounded k<=3 governed loop. Both return
+                        // text for REVIEW ONLY (INSERT_REVIEWED_PROMPT, never executed).
+                        val proposed = if (mode == "enhance") {
+                            dispatcher.dispatchBeta8790Enhance(
+                                cleanPrompt = sanitized,
+                                intentName = intent.name,
+                                receipt = receipt
+                            )
+                        } else {
+                            dispatcher.dispatchBeta8790BoundedAdvance(
+                                seedPrompt = sanitized,
+                                requestedSteps = 1
+                            ) { receipt }.last().proposedText
+                        }
                         _state.update {
                             it.copy(
                                 errorBanner = null,
                                 activeDiff = ReviewedDiffProposal(
                                     originalText = sanitized,
-                                    proposedText = single.proposedText,
+                                    proposedText = proposed,
                                     selectionStart = minSel,
                                     selectionEnd = maxSel,
                                     hadExplicitSelection = hasSelection,
@@ -432,7 +427,6 @@ class DualSubstrateHudController(
 fun DualSubstrateTerminalHudStrip(
     controller: DualSubstrateHudController,
     privacyDecision: PrivacyDecision,
-    showTerminalMacros: Boolean,
     palette: ImeThemePalette,
     inputConnectionProvider: () -> InputConnection?
 ) {
@@ -479,7 +473,7 @@ fun DualSubstrateTerminalHudStrip(
             }
         }
 
-        if (!privacyDecision.bypass && (showTerminalMacros || uiState.activeDiff == null)) {
+        if (!privacyDecision.bypass && uiState.activeDiff == null) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -570,24 +564,6 @@ fun DualSubstrateTerminalHudStrip(
                         fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold
                     )
-                }
-
-                if (showTerminalMacros) {
-                    listOf("/status", "/legit list", "/audit").forEach { macro ->
-                        HudPill(
-                            palette = palette,
-                            onClick = {
-                                controller.stageTerminalSlashMacro(macro, privacyDecision)
-                            }
-                        ) {
-                            Text(
-                                text = macro,
-                                color = palette.keyLabelPrimary,
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 11.sp
-                            )
-                        }
-                    }
                 }
             }
         }

@@ -16,7 +16,32 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    // ACT-07: the compatible development signer is environment-provided so the same
+    // checkout builds on Node Beta (OSIRIS_DEV_KEYSTORE=/mnt/c/.../debug.keystore)
+    // and Node Alpha (default ~/.android/debug.keystore) without hard-coded paths.
+    // Applied ONLY when the keystore file exists, so CI runners (no keystore) fall
+    // back to the standard debug signer instead of failing validateSigningDebug.
+    val osirisDevKeystore = file(
+        System.getenv("OSIRIS_DEV_KEYSTORE")
+            ?: "${System.getProperty("user.home")}/.android/debug.keystore"
+    )
+    signingConfigs {
+        create("osirisDev") {
+            if (osirisDevKeystore.isFile) {
+                storeFile = osirisDevKeystore
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
+        }
+    }
+
     buildTypes {
+        debug {
+            if (osirisDevKeystore.isFile) {
+                signingConfig = signingConfigs.getByName("osirisDev")
+            }
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
@@ -106,6 +131,7 @@ dependencies {
   androidTestImplementation(libs.androidx.test.ext.junit)
   androidTestImplementation(libs.androidx.test.runner)
   androidTestImplementation(libs.androidx.test.espresso.core)
+  androidTestImplementation(libs.androidx.test.uiautomator)
 
   // Navigation
   implementation(libs.androidx.navigation3.ui)
