@@ -19,18 +19,28 @@ android {
     // ACT-07: the compatible development signer is environment-provided so the same
     // checkout builds on Node Beta (OSIRIS_DEV_KEYSTORE=/mnt/c/.../debug.keystore)
     // and Node Alpha (default ~/.android/debug.keystore) without hard-coded paths.
+    // Applied ONLY when the keystore file exists, so CI runners (no keystore) fall
+    // back to the standard debug signer instead of failing validateSigningDebug.
+    val osirisDevKeystore = file(
+        System.getenv("OSIRIS_DEV_KEYSTORE")
+            ?: "${System.getProperty("user.home")}/.android/debug.keystore"
+    )
     signingConfigs {
         create("osirisDev") {
-            storeFile = file(System.getenv("OSIRIS_DEV_KEYSTORE") ?: "${System.getProperty("user.home")}/.android/debug.keystore")
-            storePassword = "android"
-            keyAlias = "androiddebugkey"
-            keyPassword = "android"
+            if (osirisDevKeystore.isFile) {
+                storeFile = osirisDevKeystore
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
         }
     }
 
     buildTypes {
         debug {
-            signingConfig = signingConfigs.getByName("osirisDev")
+            if (osirisDevKeystore.isFile) {
+                signingConfig = signingConfigs.getByName("osirisDev")
+            }
         }
         release {
             isMinifyEnabled = false
