@@ -247,6 +247,15 @@ class OsirisSmartKeyboardService :
 
     override fun onStartInputView(editorInfo: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(editorInfo, restarting)
+        // ACT-08: a changed host app / input type invalidates every in-flight
+        // inference proposal (stale-response rejection).
+        val prev = currentEditorInfo
+        if (prev == null ||
+            prev.packageName != editorInfo?.packageName ||
+            prev.inputType != editorInfo?.inputType
+        ) {
+            hudController.invalidateSession()
+        }
         currentEditorInfo = editorInfo
         swipeDeleteAnchorEnd = -1
         reEvaluatePrivacy(editorInfo, latestConfigFlow.value)
@@ -259,6 +268,7 @@ class OsirisSmartKeyboardService :
     override fun onFinishInput() {
         swipeDeleteAnchorEnd = -1
         currentEditorInfo = null
+        hudController.invalidateSession()
         clipboardRepository.onFieldTransitionOrLockout(
             enteringSensitiveBypass = privacyDecisionFlow.value.bypass,
             isFinishingInput = true

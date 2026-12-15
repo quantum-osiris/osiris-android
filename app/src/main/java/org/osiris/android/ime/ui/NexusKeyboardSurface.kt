@@ -475,7 +475,8 @@ fun NexusKeyboardSurface(
                 controller = hudController,
                 privacyDecision = privacyDecision,
                 palette = palette,
-                inputConnectionProvider = inputConnectionProvider
+                inputConnectionProvider = inputConnectionProvider,
+                terminalContext = contextKind == KeyboardContextKind.TERMINAL
             )
         }
 

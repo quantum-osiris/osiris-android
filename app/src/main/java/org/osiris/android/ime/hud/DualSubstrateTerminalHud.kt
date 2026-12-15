@@ -74,8 +74,24 @@ data class ReviewedDiffProposal(
     val isStreaming: Boolean,
     val sourceBadge: String,
     val receiptHashPrefix: String,
-    val dispositionLabel: String = "INSERT_REVIEWED_PROMPT"
+    val dispositionLabel: String = "INSERT_REVIEWED_PROMPT",
+    // ACT-08: staleness anchors — a proposal may only be inserted while the
+    // editor session and host app are unchanged since dispatch.
+    val sessionId: Long = 0L,
+    val targetPackage: String = ""
 )
+
+/** ACT-08: pure staleness check (unit-testable, no Android deps). */
+object StaleResponseGuard {
+    fun isFresh(
+        proposalSession: Long,
+        proposalPackage: String,
+        currentSession: Long,
+        currentPackage: String
+    ): Boolean = proposalSession == currentSession &&
+        proposalPackage == currentPackage &&
+        currentSession >= 0
+}
 
 data class HudUiState(
     val selectedSubstrate: SubstrateTarget = SubstrateTarget.ALPHA_ON_DEVICE,
@@ -98,8 +114,22 @@ class DualSubstrateHudController(
     private val backendModeSupplier: () -> AiBackendMode,
     private val allowLocalFallbackSupplier: () -> Boolean
 ) {
+    /** ACT-10: HORUS task lifecycle controller (governed 8790 submission). */
+    val horusTaskController = HorusTaskController(scope, dispatcher, receiptLedger)
+    val horusTask: StateFlow<HorusTaskSnapshot> = horusTaskController.task
+
     private val _state = MutableStateFlow(HudUiState())
     val state: StateFlow<HudUiState> = _state.asStateFlow()
+
+    private val sessionCounter = java.util.concurrent.atomic.AtomicLong(0)
+
+    fun currentSession(): Long = sessionCounter.get()
+
+    /** ACT-08: editor/session/app changed -> all in-flight proposals are stale. */
+    fun invalidateSession() {
+        sessionCounter.incrementAndGet()
+        clearEphemeralBuffers()
+    }
 
     private var activeJob: Job? = null
 
@@ -172,6 +202,8 @@ class DualSubstrateHudController(
         }
 
         activeJob?.cancel()
+        val dispatchSession = sessionCounter.get()
+        val dispatchPackage = privacyDecision.targetPackage
         activeJob = scope.launch {
             try {
                 val receipt = receiptLedger.mintReceipt(
@@ -196,7 +228,8 @@ class DualSubstrateHudController(
                                 selectionStart = minSel,
                                 selectionEnd = maxSel,
                                 hadExplicitSelection = hasSelection,
-                                isStreaming = true,
+                                    sessionId = dispatchSession,
+                                    targetPackage = dispatchPackage,                                isStreaming = true,
                                 sourceBadge = "β:8790 ADVANCE",
                                 receiptHashPrefix = receipt.eventHash.take(12),
                                 dispositionLabel = "CAPABILITY_PREFLIGHT"
@@ -225,7 +258,8 @@ class DualSubstrateHudController(
                                 selectionStart = minSel,
                                 selectionEnd = maxSel,
                                 hadExplicitSelection = hasSelection,
-                                isStreaming = false,
+                                    sessionId = dispatchSession,
+                                    targetPackage = dispatchPackage,                                isStreaming = false,
                                 sourceBadge = "β:8790 (k=${finalStep.iteration}/3)",
                                 receiptHashPrefix = finalStep.actionFingerprint
                                     .ifEmpty { receipt.eventHash }.take(12),
@@ -262,6 +296,8 @@ class DualSubstrateHudController(
                                         selectionStart = minSel,
                                         selectionEnd = maxSel,
                                         hadExplicitSelection = hasSelection,
+                                        sessionId = dispatchSession,
+                                        targetPackage = dispatchPackage,
                                         isStreaming = true,
                                         sourceBadge = routing.provenanceBadge,
                                         receiptHashPrefix = receipt.eventHash.take(12)
@@ -293,6 +329,8 @@ class DualSubstrateHudController(
                                         selectionStart = minSel,
                                         selectionEnd = maxSel,
                                         hadExplicitSelection = hasSelection,
+                                        sessionId = dispatchSession,
+                                        targetPackage = dispatchPackage,
                                         isStreaming = false,
                                         sourceBadge = "${routing.provenanceBadge} → α:8765",
                                         receiptHashPrefix = receipt.eventHash.take(12)
@@ -317,7 +355,8 @@ class DualSubstrateHudController(
                                     selectionStart = minSel,
                                     selectionEnd = maxSel,
                                     hadExplicitSelection = hasSelection,
-                                    isStreaming = false,
+                                        sessionId = dispatchSession,
+                                        targetPackage = dispatchPackage,                                    isStreaming = false,
                                     sourceBadge = "α:8765 LOOPBACK",
                                     receiptHashPrefix = receipt.eventHash.take(12)
                                 )
@@ -350,7 +389,8 @@ class DualSubstrateHudController(
                                     selectionStart = minSel,
                                     selectionEnd = maxSel,
                                     hadExplicitSelection = hasSelection,
-                                    isStreaming = false,
+                                        sessionId = dispatchSession,
+                                        targetPackage = dispatchPackage,                                    isStreaming = false,
                                     sourceBadge = "β:8790 RTX-5070Ti",
                                     receiptHashPrefix = receipt.eventHash.take(12)
                                 )
@@ -375,7 +415,8 @@ class DualSubstrateHudController(
                                     selectionStart = minSel,
                                     selectionEnd = maxSel,
                                     hadExplicitSelection = hasSelection,
-                                    isStreaming = false,
+                                        sessionId = dispatchSession,
+                                        targetPackage = dispatchPackage,                                    isStreaming = false,
                                     sourceBadge = "☁ ${provider.name}",
                                     receiptHashPrefix = receipt.eventHash.take(12)
                                 )
@@ -394,9 +435,31 @@ class DualSubstrateHudController(
         }
     }
 
-    fun insertExplicitlySelectedResult(ic: InputConnection?) {
+    /**
+     * ACT-08: insert a reviewed proposal. Rejects stale responses (editor,
+     * session, or host app changed since dispatch) and strips CR/LF/control
+     * sequences in terminal contexts so commitText can never trigger execution.
+     */
+    fun insertExplicitlySelectedResult(
+        ic: InputConnection?,
+        currentPackage: String,
+        terminalContext: Boolean
+    ) {
         val proposal = _state.value.activeDiff ?: return
         if (proposal.isStreaming || proposal.proposedText.isBlank()) return
+        if (!StaleResponseGuard.isFresh(
+                proposal.sessionId, proposal.targetPackage, sessionCounter.get(), currentPackage
+            )
+        ) {
+            _state.update {
+                it.copy(
+                    activeDiff = null,
+                    errorBanner = "Stale inference response discarded (editor/session changed)."
+                )
+            }
+            return
+        }
+        val commitText = Sys021TextSanitizer.sanitizeForCommit(proposal.proposedText, terminalContext)
         if (ic != null) {
             ic.beginBatchEdit()
             try {
@@ -407,7 +470,7 @@ class DualSubstrateHudController(
                     val len = cur?.text?.length ?: 0
                     if (len > 0) ic.setSelection(0, len)
                 }
-                ic.commitText(proposal.proposedText, 1)
+                ic.commitText(commitText, 1)
             } finally {
                 ic.endBatchEdit()
             }
@@ -428,7 +491,8 @@ fun DualSubstrateTerminalHudStrip(
     controller: DualSubstrateHudController,
     privacyDecision: PrivacyDecision,
     palette: ImeThemePalette,
-    inputConnectionProvider: () -> InputConnection?
+    inputConnectionProvider: () -> InputConnection?,
+    terminalContext: Boolean = false
 ) {
     val uiState by controller.state.collectAsState()
 
@@ -443,7 +507,11 @@ fun DualSubstrateTerminalHudStrip(
                     proposal = diff,
                     palette = palette,
                     onAcceptInsert = {
-                        controller.insertExplicitlySelectedResult(inputConnectionProvider())
+                        controller.insertExplicitlySelectedResult(
+                            ic = inputConnectionProvider(),
+                            currentPackage = privacyDecision.targetPackage,
+                            terminalContext = terminalContext
+                        )
                     },
                     onRevertDiscard = {
                         controller.clearEphemeralBuffers()
@@ -564,6 +632,64 @@ fun DualSubstrateTerminalHudStrip(
                         fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold
                     )
+                }
+
+                // ACT-10: HORUS task lifecycle — operator-visible state pill
+                val task = controller.horusTask.value
+                if (task.state != HorusTaskState.DRAFT) {
+                    HudPill(palette = palette, onClick = {}) {
+                        Text(
+                            text = "🎯 HORUS: ${task.state.label}" +
+                                (task.taskId?.let { " #$it" } ?: ""),
+                            color = when (task.state) {
+                                HorusTaskState.VERIFIED -> Color(0xFF34D399)
+                                HorusTaskState.FAILED, HorusTaskState.BLOCKED -> Color(0xFFF87171)
+                                HorusTaskState.CANCELLED -> palette.keyLabelSecondary
+                                HorusTaskState.AWAITING_AUTHORIZATION -> Color(0xFFFBBF24)
+                                else -> Color(0xFF38BDF8)
+                            },
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    if (task.state == HorusTaskState.AWAITING_AUTHORIZATION) {
+                        HudPill(
+                            palette = palette,
+                            highlighted = true,
+                            onClick = {
+                                controller.horusTaskController.authorizeAndSubmit(
+                                    surfaceTrust = privacyDecision.surfaceTrust,
+                                    targetPackage = privacyDecision.targetPackage
+                                )
+                            }
+                        ) {
+                            Text(
+                                text = "▶ Authorize Task (explicit)",
+                                color = Color(0xFFFBBF24),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                    if (task.state != HorusTaskState.VERIFIED && task.state != HorusTaskState.CANCELLED) {
+                        HudPill(palette = palette, onClick = { controller.horusTaskController.cancel() }) {
+                            Text("✕ Cancel", color = palette.keyLabelSecondary, fontSize = 11.sp)
+                        }
+                    }
+                }
+                HudPill(
+                    palette = palette,
+                    onClick = {
+                        // begin a HORUS task from the current editor draft;
+                        // lands in AWAITING_AUTHORIZATION, never auto-executes
+                        val ic = inputConnectionProvider()
+                        val draft = ic?.getSelectedText(0)?.toString()
+                            ?: ic?.getTextBeforeCursor(1500, 0)?.toString()
+                            ?: ""
+                        controller.horusTaskController.beginTask(draft.trim())
+                    }
+                ) {
+                    Text("🎯 Task", color = Color(0xFFA78BFA), fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
         }
