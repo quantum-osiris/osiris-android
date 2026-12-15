@@ -8,7 +8,7 @@ android {
     namespace = "org.osiris.android"
     compileSdk = 37
     defaultConfig {
-        applicationId = "org.osiris.android.nexus"
+        applicationId = "org.osiris.android"
         minSdk = 33
         targetSdk = 37
         versionCode = 4
