@@ -49,10 +49,14 @@ import org.osiris.android.ime.cloud.SovereignApiKeyVault
 import org.osiris.android.ime.governance.SovereignEd25519Vault
 import org.osiris.android.ime.governance.Sys021ReceiptLedger
 import org.osiris.android.ime.hud.DualSubstrateHudController
+import org.osiris.android.app.broker.BrokerAiRuntime
+import org.osiris.android.execution.BetaClientRequestSigner
+import org.osiris.android.execution.BrokerEd25519Crypto
+import org.osiris.android.execution.SignedBetaLoopbackPoster
 import org.osiris.android.ime.prefs.ImeConfig
 import org.osiris.android.ime.prefs.ImeLayoutMode
 import org.osiris.android.ime.prefs.ImePreferencesRepository
-import org.osiris.android.ime.prefs.osirisImeDataStore
+import org.osiris.android.ime.prefs.SplitLayoutMode
 import org.osiris.android.ime.privacy.BypassReason
 import org.osiris.android.ime.privacy.PrivacyDecision
 import org.osiris.android.ime.privacy.PrivacyInputFilter
@@ -144,12 +148,25 @@ class OsirisSmartKeyboardService :
         savedStateController.performRestore(null)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
 
-        prefsRepository = ImePreferencesRepository(applicationContext.osirisImeDataStore)
+        prefsRepository = ImePreferencesRepository(applicationContext)
         hostVerifier = SovereignHostVerifier(applicationContext)
         ed25519Vault = SovereignEd25519Vault(applicationContext)
         receiptLedger = Sys021ReceiptLedger(applicationContext, ed25519Vault)
-        liteRtEngine = LiteRtAutoEnhanceEngine(applicationContext)
-        loopbackDispatcher = LoopbackSubstrateDispatcher()
+        // Phase-4: the LiteRT-LM engine lives inside the broker process, not the IME view tree
+        liteRtEngine = BrokerAiRuntime.getOrCreate(applicationContext)
+        // ACT-03: β:8790 worker requires SEC-010 signed client auth; reuse the
+        // broker's pinned Ed25519 client key via the qualified :execution poster.
+        val brokerStorageCtx = applicationContext.createDeviceProtectedStorageContext()
+            ?: applicationContext
+        loopbackDispatcher = LoopbackSubstrateDispatcher(
+            betaPoster = SignedBetaLoopbackPoster(
+                BetaClientRequestSigner(
+                    BrokerEd25519Crypto.loadOrCreate(
+                        java.io.File(brokerStorageCtx.filesDir, "keys/osiris_broker_client_ed25519.key")
+                    )
+                )
+            )
+        )
         apiKeyVault = SovereignApiKeyVault(applicationContext)
         cloudClient = CloudFrontierClient(apiKeyVault)
         hudController = DualSubstrateHudController(
@@ -159,7 +176,9 @@ class OsirisSmartKeyboardService :
             receiptLedger = receiptLedger,
             cloudClient = cloudClient,
             apiKeyVault = apiKeyVault,
-            activeProviderSupplier = { latestConfigFlow.value.activeCloudProvider }
+            activeProviderSupplier = { latestConfigFlow.value.activeCloudProvider },
+            backendModeSupplier = { latestConfigFlow.value.aiBackendMode },
+            allowLocalFallbackSupplier = { latestConfigFlow.value.allowLocalLoopbackFallback }
         )
         clipboardRepository = EncryptedClipboardRepository(
             appContext = applicationContext,
@@ -431,15 +450,12 @@ class OsirisSmartKeyboardService :
     }
 
     override fun onCycleActiveLayoutMode() {
-        val cfg = latestConfigFlow.value
-        val isWide = isWideUnfoldedFlow.value
-        val current = if (isWide) cfg.unfoldedLayoutMode else cfg.foldedLayoutMode
-        val modes = ImeLayoutMode.entries
-        val next = modes[(current.ordinal + 1) % modes.size]
-        serviceScope.launch {
-            if (isWide) prefsRepository.setUnfoldedLayoutMode(next)
-            else prefsRepository.setFoldedLayoutMode(next)
-        }
+        // Phase-1.2: the ribbon layout button cycles the split-layout policy
+        // (AUTO_POSTURE -> ALWAYS_SPLIT -> ALWAYS_UNIFIED); posture + floating
+        // guards are resolved in KeyboardLayoutModel.effectiveLayout().
+        val modes = SplitLayoutMode.entries
+        val next = modes[(latestConfigFlow.value.splitLayoutMode.ordinal + 1) % modes.size]
+        serviceScope.launch { prefsRepository.setSplitLayoutMode(next) }
     }
 
     override fun onSwapOneHandedSide(toRight: Boolean) {

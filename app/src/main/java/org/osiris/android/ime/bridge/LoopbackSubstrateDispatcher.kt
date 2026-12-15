@@ -3,17 +3,21 @@ package org.osiris.android.ime.bridge
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
 import org.json.JSONObject
+import org.osiris.android.execution.DefaultFixedLengthLoopbackPoster
+import org.osiris.android.execution.FixedLengthLoopbackPoster
+import org.osiris.android.execution.LoopbackHttpResult
 import org.osiris.android.ime.governance.GovernancePolicyException
 import org.osiris.android.ime.governance.Rfc8785Jcs
 import org.osiris.android.ime.governance.Sys021EvidenceReceipt
 import org.osiris.android.ime.governance.Sys021TextSanitizer
-import java.io.BufferedReader
-import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.URI
 import java.net.URL
 import java.nio.charset.StandardCharsets
 
@@ -73,7 +77,20 @@ object CapabilityGapAnalyzer {
     }
 }
 
-class LoopbackSubstrateDispatcher {
+@Serializable
+private data class BetaWorkerResponse(
+    val ok: Boolean = false,
+    val error: String? = null,
+    val output_text: String? = null,
+    val model_used: String? = null,
+    val execution_class: String? = null
+)
+
+private val BETA_JSON = Json { ignoreUnknownKeys = true }
+
+class LoopbackSubstrateDispatcher(
+    private val betaPoster: FixedLengthLoopbackPoster = DefaultFixedLengthLoopbackPoster
+) {
 
     companion object {
         const val LOOPBACK_HOST = "127.0.0.1"
@@ -181,6 +198,40 @@ class LoopbackSubstrateDispatcher {
         }
     }
 
+    /**
+     * ACT-03/04: single governed ✨ Enhance round-trip against the Node Beta
+     * worker's authenticated HTTP endpoint `/v1/enhance`. The request is signed
+     * by [betaPoster] (SEC-010 client-auth headers); the reply text is returned
+     * for REVIEW ONLY — the caller must never auto-execute it.
+     */
+    suspend fun dispatchBeta8790Enhance(
+        cleanPrompt: String,
+        intentName: String,
+        receipt: Sys021EvidenceReceipt
+    ): String = withContext(Dispatchers.IO) {
+        val text = Sys021TextSanitizer.sanitize(cleanPrompt).cleanText
+        Sys025StaticFirewall.assertSafePayload(text)
+        val payload = Rfc8785Jcs.canonicalize(
+            mapOf(
+                "schema" to "osiris.ndjson-worker-req.v1",
+                "mode" to "enhance",
+                "intent" to intentName,
+                "draft" to text,
+                "prompt" to text,
+                "task_id" to "ime-enhance-${receipt.monotonicNonce}",
+                "intent_digest_sha256" to receipt.eventHash,
+                "action_fingerprint" to receipt.eventHash,
+                "signature_ed25519" to receipt.signatureEd25519Hex,
+                "signer_pubkey_ed25519" to receipt.signerPubKeyHex,
+                "timestamp_ns" to receipt.timestampNs,
+                "monotonic_nonce" to receipt.monotonicNonce,
+                "preset" to "grounded_sys024"
+            )
+        )
+        val proposed = postBeta8790Enhance(payload)
+        Sys021TextSanitizer.sanitize(proposed).cleanText
+    }
+
     suspend fun dispatchBeta8790BoundedAdvance(
         seedPrompt: String,
         requestedSteps: Int = 1,
@@ -209,64 +260,91 @@ class LoopbackSubstrateDispatcher {
                 }
 
                 val stepReceipt = mintStepReceipt(currentText)
-                val ndjsonPayload = Rfc8785Jcs.canonicalize(
+                val payload = Rfc8785Jcs.canonicalize(
                     mapOf(
                         "schema" to "osiris.ndjson-worker-req.v1",
                         "mode" to "advance",
                         "iteration" to k,
                         "max_iterations" to boundedSteps,
+                        "draft" to currentText,
                         "prompt" to currentText,
+                        "task_id" to "ime-advance-${stepReceipt.monotonicNonce}",
+                        "intent_digest_sha256" to stepReceipt.eventHash,
                         "action_fingerprint" to stepReceipt.eventHash,
                         "signature_ed25519" to stepReceipt.signatureEd25519Hex,
                         "signer_pubkey_ed25519" to stepReceipt.signerPubKeyHex,
                         "timestamp_ns" to stepReceipt.timestampNs,
-                        "monotonic_nonce" to stepReceipt.monotonicNonce
+                        "monotonic_nonce" to stepReceipt.monotonicNonce,
+                        "preset" to "grounded_sys024"
                     )
                 )
-                val payloadBytes = ndjsonPayload.toByteArray(StandardCharsets.UTF_8)
+                val payloadBytes = payload.toByteArray(StandardCharsets.UTF_8)
                 if (payloadBytes.size > MAX_HUD_PAYLOAD_BYTES) {
-                    throw GovernancePolicyException(413, "NDJSON capsule exceeds 64 KiB cap")
+                    throw GovernancePolicyException(413, "capsule exceeds 64 KiB cap")
                 }
 
-                val responseLine = sendSingleNdjsonLine8790(ndjsonPayload)
-                val respJson = JSONObject(responseLine)
-                val remoteDisp = runCatching {
-                    GapDisposition.valueOf(respJson.optString("disposition", "READY"))
-                }.getOrDefault(GapDisposition.BLOCKED)
-
+                val result = postBeta8790EnhanceBytes(payloadBytes)
+                val resp = runCatching { BETA_JSON.decodeFromString<BetaWorkerResponse>(result.body) }.getOrNull()
+                    ?: throw GovernancePolicyException(502, "Non-JSON reply from β:8790 (HTTP ${result.statusCode})")
+                val remoteOk = resp.ok
+                val remoteError = resp.error.orEmpty()
                 val nextProposed = Sys021TextSanitizer.sanitize(
-                    respJson.optString("proposed_prompt", currentText)
+                    resp.output_text ?: currentText
                 ).cleanText
+
+                val remoteDisp = if (result.statusCode == 200 && remoteOk) {
+                    GapDisposition.READY
+                } else {
+                    GapDisposition.BLOCKED
+                }
 
                 results += AdvanceStepResult(
                     iteration = k,
                     disposition = remoteDisp,
-                    proposedText = nextProposed,
+                    proposedText = if (remoteDisp == GapDisposition.READY) nextProposed else currentText,
                     actionFingerprint = stepReceipt.eventHash
                 )
-
-                if (remoteDisp != GapDisposition.READY) break
+                if (remoteDisp != GapDisposition.READY) {
+                    if (remoteError.isNotBlank()) {
+                        throw GovernancePolicyException(
+                            result.statusCode.coerceIn(400, 599),
+                            "β:8790 refused advance: $remoteError"
+                        )
+                    }
+                    break
+                }
                 currentText = nextProposed
             }
         }
         results
     }
 
-    private fun sendSingleNdjsonLine8790(ndjsonLine: String): String {
-        val loopbackAddr = InetAddress.getByName(LOOPBACK_HOST)
-        Socket().use { socket ->
-            socket.connect(InetSocketAddress(loopbackAddr, PORT_NODE_BETA_WORKER), 2_500)
-            socket.soTimeout = 35_000
-            val out = socket.getOutputStream()
-            out.write("$ndjsonLine\n".toByteArray(StandardCharsets.UTF_8))
-            out.flush()
-
-            val reader = BufferedReader(
-                InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8)
+    private fun postBeta8790Enhance(payloadJson: String): String {
+        val bytes = payloadJson.toByteArray(StandardCharsets.UTF_8)
+        val result = postBeta8790EnhanceBytes(bytes)
+        if (result.statusCode !in 200..299) {
+            throw GovernancePolicyException(
+                result.statusCode.coerceIn(400, 599),
+                "β:8790 HTTP ${result.statusCode}: ${result.body.take(200)}"
             )
-            return reader.readLine()
-                ?: throw GovernancePolicyException(502, "Empty NDJSON reply from β:8790")
         }
+        val resp = runCatching { BETA_JSON.decodeFromString<BetaWorkerResponse>(result.body) }.getOrNull()
+            ?: throw GovernancePolicyException(502, "Non-JSON reply from β:8790")
+        if (!resp.ok) {
+            throw GovernancePolicyException(
+                422,
+                "β:8790 enhance refused: ${resp.error ?: "unknown"}"
+            )
+        }
+        return resp.output_text.orEmpty()
+    }
+
+    private fun postBeta8790EnhanceBytes(payloadBytes: ByteArray): LoopbackHttpResult {
+        val url = "http://$LOOPBACK_HOST:$PORT_NODE_BETA_WORKER/v1/enhance"
+        require(URI(url).host == LOOPBACK_HOST || URI(url).host == "localhost") {
+            "β worker dispatch is loopback-only"
+        }
+        return betaPoster.postJson(url, payloadBytes, 5_000, 60_000)
     }
 
     private fun checkHttp200(urlString: String): Boolean = try {

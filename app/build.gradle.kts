@@ -16,7 +16,22 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    // ACT-07: the compatible development signer is environment-provided so the same
+    // checkout builds on Node Beta (OSIRIS_DEV_KEYSTORE=/mnt/c/.../debug.keystore)
+    // and Node Alpha (default ~/.android/debug.keystore) without hard-coded paths.
+    signingConfigs {
+        create("osirisDev") {
+            storeFile = file(System.getenv("OSIRIS_DEV_KEYSTORE") ?: "${System.getProperty("user.home")}/.android/debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
+    }
+
     buildTypes {
+        debug {
+            signingConfig = signingConfigs.getByName("osirisDev")
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
@@ -106,6 +121,7 @@ dependencies {
   androidTestImplementation(libs.androidx.test.ext.junit)
   androidTestImplementation(libs.androidx.test.runner)
   androidTestImplementation(libs.androidx.test.espresso.core)
+  androidTestImplementation(libs.androidx.test.uiautomator)
 
   // Navigation
   implementation(libs.androidx.navigation3.ui)

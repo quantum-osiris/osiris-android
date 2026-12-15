@@ -193,6 +193,9 @@ class OsirisBrokerService : Service() {
     override fun onCreate() {
         super.onCreate()
         engine = OsirisBrokerRuntime.getOrCreate(applicationContext)
+        // Phase-4: host the LiteRT-LM engine singleton inside the broker process
+        // so the IME never loads .litertlm weights in a detached UI tree.
+        BrokerAiRuntime.getOrCreate(applicationContext)
     }
 
     override fun onBind(intent: Intent?): IBinder {

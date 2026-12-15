@@ -9,6 +9,7 @@ import android.os.VibratorManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -31,6 +32,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.Keyboard
@@ -51,6 +53,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
@@ -79,25 +82,52 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import org.osiris.android.app.broker.BrokerAiRuntime
 import org.osiris.android.ime.cloud.CloudProvider
 import org.osiris.android.ime.cloud.SovereignApiKeyVault
+import org.osiris.android.ime.prefs.AiBackendMode
 import org.osiris.android.ime.prefs.ImeConfig
 import org.osiris.android.ime.prefs.ImeLayoutMode
 import org.osiris.android.ime.prefs.ImePreferencesRepository
 import org.osiris.android.ime.prefs.ImeThemePreset
-import org.osiris.android.ime.prefs.osirisImeDataStore
+import org.osiris.android.ime.prefs.KeyHeightScale
+import org.osiris.android.ime.prefs.SplitLayoutMode
 import org.osiris.android.ime.prefs.resolveImeThemePalette
 import org.osiris.android.ime.privacy.HostVerificationSnapshot
 import org.osiris.android.ime.privacy.SovereignHostVerifier
+import java.io.File
 import kotlin.math.roundToInt
 
 class OsirisImeSettingsActivity : ComponentActivity() {
 
+    private var importStatusMessage by mutableStateOf<String?>(null)
+
+    private val importModelPicker =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri == null) return@registerForActivityResult
+            importStatusMessage = try {
+                val resolver = contentResolver
+                val displayName = resolver.query(uri, null, null, null, null)?.use { cursor ->
+                    val idx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0 && cursor.moveToFirst()) cursor.getString(idx) else "model.litertlm"
+                } ?: "model.litertlm"
+                val target = BrokerAiRuntime.importTarget(applicationContext, displayName)
+                resolver.openInputStream(uri)?.use { input ->
+                    target.outputStream().use { output -> input.copyTo(output) }
+                } ?: error("unreadable document")
+                "Imported ${target.name} (${target.length()} bytes) into ${File(target.parent).name}/"
+            } catch (err: Throwable) {
+                "Import failed: ${err.message ?: "unknown"}"
+            }
+        }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        val repo = ImePreferencesRepository(applicationContext.osirisImeDataStore)
+        val repo = ImePreferencesRepository(applicationContext)
         val verifier = SovereignHostVerifier(applicationContext)
         val keyVault = SovereignApiKeyVault(applicationContext)
 
@@ -114,11 +144,28 @@ class OsirisImeSettingsActivity : ComponentActivity() {
                 OsirisImeSettingsScreen(
                     repository = repo,
                     hostVerifier = verifier,
-                    keyVault = keyVault
+                    keyVault = keyVault,
+                    onImportLitertLmModel = { importModelPicker.launch(arrayOf("*/*")) },
+                    importStatusMessage = importStatusMessage,
+                    onRunAiSmokeTest = {
+                        val engine = BrokerAiRuntime.getOrCreate(applicationContext)
+                        runAiSmokeTestMessage = null
+                        CoroutineScope(Dispatchers.Main).launch {
+                            val status = engine.ensureLoaded()
+                            runAiSmokeTestMessage = if (status.ready) {
+                                "LiteRT-LM ready on ${status.accelerator} (${status.modelFilename})"
+                            } else {
+                                "No .litertlm staged: ${status.diagnostic}"
+                            }
+                        }
+                    },
+                    aiSmokeTestMessage = runAiSmokeTestMessage
                 )
             }
         }
     }
+
+    private var runAiSmokeTestMessage by mutableStateOf<String?>(null)
 }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -126,7 +173,11 @@ class OsirisImeSettingsActivity : ComponentActivity() {
 fun OsirisImeSettingsScreen(
     repository: ImePreferencesRepository,
     hostVerifier: SovereignHostVerifier,
-    keyVault: SovereignApiKeyVault
+    keyVault: SovereignApiKeyVault,
+    onImportLitertLmModel: () -> Unit,
+    importStatusMessage: String?,
+    onRunAiSmokeTest: () -> Unit,
+    aiSmokeTestMessage: String?
 ) {
     val config by repository.configFlow.collectAsState(initial = ImeConfig())
     val scope = rememberCoroutineScope()
@@ -183,6 +234,25 @@ fun OsirisImeSettingsScreen(
                 title = "Fold 8 Posture Layout Modes",
                 icon = Icons.Default.Keyboard
             ) {
+                Text(
+                    text = "Split Layout Mode (resolved against posture; floating & <600dp always force Unified)",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = Color(0xFFCBD5E1)
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    SplitLayoutMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = config.splitLayoutMode == mode,
+                            onClick = { scope.launch { repository.setSplitLayoutMode(mode) } },
+                            label = { Text(mode.label) }
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(8.dp))
                 Text(
                     text = "Unfolded Inner Display (WIDE_INNER_LAYOUT • sw821dp)",
                     style = MaterialTheme.typography.labelLarge,
@@ -254,24 +324,35 @@ fun OsirisImeSettingsScreen(
                 )
 
                 Text(
-                    text = "Row Key Height: ${config.keyHeightDp} dp",
+                    text = "Key Height Scale: ${config.keyHeightScale.label}",
                     fontWeight = FontWeight.Medium
                 )
-                Slider(
-                    value = config.keyHeightDp.toFloat(),
-                    onValueChange = { value ->
-                        scope.launch { repository.setKeyHeightDp(value.roundToInt()) }
-                    },
-                    valueRange = ImeConfig.MIN_KEY_HEIGHT_DP.toFloat()..ImeConfig.MAX_KEY_HEIGHT_DP.toFloat()
-                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    KeyHeightScale.entries.forEach { scale ->
+                        FilterChip(
+                            selected = config.keyHeightScale == scale,
+                            onClick = { scope.launch { repository.setKeyHeightScale(scale) } },
+                            label = { Text(scale.label) }
+                        )
+                    }
+                }
 
                 HorizontalDivider(color = Color(0xFF1E293B))
 
                 PreferenceSwitchRow(
                     title = "Dedicated Number Row (1–0)",
-                    subtitle = "Top split row [1-5] | [6-0] matching Samsung Fold layout",
+                    subtitle = "Top split row [1-5] | [6-0] matching Samsung Fold layout; letters keep the deduped long-press map",
                     checked = config.showNumberRow,
                     onCheckedChange = { scope.launch { repository.setShowNumberRow(it) } }
+                )
+                PreferenceSwitchRow(
+                    title = "Terminal Snippet Bar",
+                    subtitle = "1-row scrollable shell snippets (pytest -q, git status, …) in com.termux, inserted without newline",
+                    checked = config.showTerminalSnippetBar,
+                    onCheckedChange = { scope.launch { repository.setShowTerminalSnippetBar(it) } }
                 )
                 PreferenceSwitchRow(
                     title = "Key Borders",
@@ -325,6 +406,13 @@ fun OsirisImeSettingsScreen(
                         scope.launch { repository.setLongPressDelayMs(value.roundToInt()) }
                     },
                     valueRange = ImeConfig.MIN_LONG_PRESS_MS.toFloat()..ImeConfig.MAX_LONG_PRESS_MS.toFloat()
+                )
+
+                PreferenceSwitchRow(
+                    title = "Keypress Sound",
+                    subtitle = "Audible key click on tap (haptics remain the primary feedback)",
+                    checked = config.keypressSoundEnabled,
+                    onCheckedChange = { scope.launch { repository.setKeypressSoundEnabled(it) } }
                 )
 
                 HorizontalDivider(color = Color(0xFF1E293B))
@@ -382,7 +470,7 @@ fun OsirisImeSettingsScreen(
                 )
                 PreferenceSwitchRow(
                     title = "Auto-Show α⇄β Terminal HUD in Termux",
-                    subtitle = "Display 1-tap /status, /legit list, and Node Beta dispatch pills above the ribbon when focused in Termux",
+                    subtitle = "Display the substrate pill + Node Beta dispatch pills above the ribbon when focused in Termux",
                     checked = config.showTerminalHudInTermux,
                     onCheckedChange = {
                         scope.launch { repository.setShowTerminalHudInTermux(it) }
@@ -401,6 +489,75 @@ fun OsirisImeSettingsScreen(
 
                 HostAttestationRow(label = "Termux Host", snapshot = termuxStatus)
                 HostAttestationRow(label = "OSIRIS Edge Bridge", snapshot = bridgeStatus)
+            }
+
+            SettingsSectionCard(
+                title = "AI Backend (Broker-Hosted)",
+                icon = Icons.Default.AutoAwesome
+            ) {
+                Text(
+                    text = "✦ Enhance backend — LiteRT-LM engine is owned by OsirisBrokerService (NPU→GPU→CPU), never by the keyboard view tree",
+                    fontSize = 11.sp,
+                    color = Color(0xFF94A3B8)
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    AiBackendMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = config.aiBackendMode == mode,
+                            onClick = { scope.launch { repository.setAiBackendMode(mode) } },
+                            label = { Text(mode.label) }
+                        )
+                    }
+                }
+
+                PreferenceSwitchRow(
+                    title = "Local Loopback Fallback",
+                    subtitle = "When LiteRT-LM has no .litertlm staged, transparently fall back to verified 127.0.0.1 loopback (Ollama :11434 / Horus :8775 / β :8790)",
+                    checked = config.allowLocalLoopbackFallback,
+                    onCheckedChange = {
+                        scope.launch { repository.setAllowLocalLoopbackFallback(it) }
+                    }
+                )
+
+                HorizontalDivider(color = Color(0xFF1E293B))
+
+                val staged = remember(importStatusMessage, aiSmokeTestMessage) {
+                    BrokerAiRuntime.discoverLitertLmModels(context)
+                }
+                Text(
+                    text = if (staged.isEmpty()) {
+                        "No .litertlm model staged in files/models or external files/models"
+                    } else {
+                        "Staged models: ${staged.joinToString { it.name }}"
+                    },
+                    fontSize = 11.sp,
+                    color = if (staged.isEmpty()) Color(0xFFF59E0B) else Color(0xFF10B981)
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Button(
+                        onClick = onImportLitertLmModel,
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0891B2))
+                    ) {
+                        Text("Import .litertlm Model", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    OutlinedButton(onClick = onRunAiSmokeTest) {
+                        Text("Run AI Smoke Test", fontSize = 12.sp)
+                    }
+                }
+                importStatusMessage?.let {
+                    Text(it, fontSize = 11.sp, color = Color(0xFF38BDF8))
+                }
+                aiSmokeTestMessage?.let {
+                    Text(it, fontSize = 11.sp, color = Color(0xFF34D399))
+                }
             }
 
             var draftKey by remember { mutableStateOf("") }
