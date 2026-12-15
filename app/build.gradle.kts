@@ -5,10 +5,10 @@ plugins {
 }
 
 android {
-    namespace = "org.osiris.android.app"
+    namespace = "org.osiris.android"
     compileSdk = 37
     defaultConfig {
-        applicationId = "org.osiris.android"
+        applicationId = "org.osiris.android.nexus"
         minSdk = 33
         targetSdk = 37
         versionCode = 4
@@ -31,6 +31,10 @@ android {
       aidl = false
       buildConfig = false
       shaders = false
+    }
+
+    testOptions {
+        unitTests.isReturnDefaultValues = true
     }
 
     sourceSets {
@@ -72,6 +76,14 @@ dependencies {
   implementation(libs.androidx.window)
   implementation(libs.androidx.lifecycle.runtime.ktx)
   implementation(libs.androidx.activity.compose)
+
+  // NEXUS IME v2 (org.osiris.android.ime.*): prefs, clipboard vault, signing, local LLM
+  implementation(libs.androidx.datastore.preferences)
+  implementation(libs.androidx.savedstate.ktx)
+  implementation(libs.kotlinx.coroutines.android)
+  implementation(libs.androidx.compose.material.icons.extended)
+  implementation(libs.litertlm.android)
+  implementation(libs.bouncycastle.bcprov)
 
   // Arch Components
   implementation(libs.androidx.lifecycle.runtime.compose)

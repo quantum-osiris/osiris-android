@@ -1,13 +1,24 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+    <uses-permission android:name="android.permission.VIBRATE" />
+
+    <!-- Package visibility required on Android 11–17 for SHA-256 host cert attestation -->
+    <queries>
+        <package android:name="com.termux" />
+        <package android:name="com.osiris.edge.bridge" />
+        <package android:name="org.osiris.android" />
+        <package android:name="org.osiris.android.nexus" />
+    </queries>
+
     <!-- Minimal explicitly justified permissions (AT-SEC-08 / Android 17 API 37) -->
     <permission
-        android:name="org.osiris.android.permission.BIND_OSIRIS_BROKER"
+        android:name="${applicationId}.permission.BIND_OSIRIS_BROKER"
         android:protectionLevel="signature" />
 
-    <uses-permission android:name="org.osiris.android.permission.BIND_OSIRIS_BROKER" />
+    <uses-permission android:name="${applicationId}.permission.BIND_OSIRIS_BROKER" />
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
@@ -21,8 +32,17 @@
         android:supportsRtl="true"
         android:windowSoftInputMode="adjustResize"
         android:theme="@style/Theme.OSIRISAndroid">
+
+        <!-- Required for LiteRT-LM Backend.GPU() OpenCL acceleration on Snapdragon Adreno -->
+        <uses-native-library
+            android:name="libOpenCL.so"
+            android:required="false" />
+        <uses-native-library
+            android:name="libvndksupport.so"
+            android:required="false" />
+
         <activity
-            android:name=".MainActivity"
+            android:name=".app.MainActivity"
             android:allowEmbedded="true"
             android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenLayout|screenSize|smallestScreenSize|density|uiMode|colorMode"
             android:resizeableActivity="true"
@@ -33,7 +53,7 @@
             </intent-filter>
         </activity>
         <activity
-            android:name=".settings.OsirisKeyboardSettingsActivity"
+            android:name=".app.settings.OsirisKeyboardSettingsActivity"
             android:allowEmbedded="true"
             android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenLayout|screenSize|smallestScreenSize|density|uiMode|colorMode"
             android:resizeableActivity="true"
@@ -47,8 +67,8 @@
 
         <!-- Signature-guarded OSIRIS Broker IPC Service (NEXUS Invariant 1 & 4) -->
         <service
-            android:name=".broker.OsirisBrokerService"
-            android:permission="org.osiris.android.permission.BIND_OSIRIS_BROKER"
+            android:name=".app.broker.OsirisBrokerService"
+            android:permission="${applicationId}.permission.BIND_OSIRIS_BROKER"
             android:exported="true">
             <intent-filter>
                 <action android:name="org.osiris.android.action.BIND_OSIRIS_BROKER" />
@@ -57,7 +77,7 @@
 
         <!-- Wave 2 (N-05): "OSIRIS Enhance everywhere" floating text-selection toolbar action -->
         <activity
-            android:name=".surfaces.OsirisProcessTextActivity"
+            android:name=".app.surfaces.OsirisProcessTextActivity"
             android:label="OSIRIS Enhance"
             android:excludeFromRecents="true"
             android:exported="true">
@@ -69,8 +89,8 @@
         </activity>
 
         <activity-alias
-            android:name=".surfaces.OsirisCheckClaimsAlias"
-            android:targetActivity=".surfaces.OsirisProcessTextActivity"
+            android:name=".app.surfaces.OsirisCheckClaimsAlias"
+            android:targetActivity=".app.surfaces.OsirisProcessTextActivity"
             android:label="OSIRIS Check Claims"
             android:exported="true">
             <intent-filter>
@@ -82,7 +102,7 @@
 
         <!-- Wave 2 Share Target: "Send to OSIRIS" (OpenQASM 3 / DNA-Lang / outreach drafts) -->
         <activity
-            android:name=".surfaces.OsirisShareTargetActivity"
+            android:name=".app.surfaces.OsirisShareTargetActivity"
             android:label="Send to OSIRIS"
             android:excludeFromRecents="true"
             android:exported="true">
@@ -95,7 +115,7 @@
 
         <!-- Wave 2 Quick Settings Tile -->
         <service
-            android:name=".surfaces.OsirisNodeQuickTileService"
+            android:name=".app.surfaces.OsirisNodeQuickTileService"
             android:icon="@mipmap/ic_launcher"
             android:label="OSIRIS Nodes"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE"
@@ -107,13 +127,35 @@
 
         <!-- Wave 2 Android 11+ Device Controls & One UI 9 Charging Screen Saver Provider -->
         <service
-            android:name=".surfaces.OsirisDeviceControlsService"
+            android:name=".app.surfaces.OsirisDeviceControlsService"
             android:label="OSIRIS Sovereign Console"
             android:permission="android.permission.BIND_CONTROLS"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.service.controls.ControlsProviderService" />
             </intent-filter>
+        </service>
+
+        <!-- NEXUS IME v2 settings surface -->
+        <activity
+            android:name="org.osiris.android.ime.settings.OsirisImeSettingsActivity"
+            android:exported="true"
+            android:label="OSIRIS IME Settings"
+            android:launchMode="singleTop"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
+
+        <!-- NEXUS IME v2 input method service (SYS-021 zero passive telemetry) -->
+        <service
+            android:name="org.osiris.android.ime.OsirisSmartKeyboardService"
+            android:exported="true"
+            android:label="OSIRIS NEXUS Keyboard"
+            android:permission="android.permission.BIND_INPUT_METHOD">
+            <intent-filter>
+                <action android:name="android.view.InputMethod" />
+            </intent-filter>
+            <meta-data
+                android:name="android.view.im"
+                android:resource="@xml/method" />
         </service>
     </application>
 

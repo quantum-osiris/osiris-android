@@ -1,0 +1,726 @@
+package org.osiris.android.ime.hud
+
+import android.view.inputmethod.ExtractedTextRequest
+import android.view.inputmethod.InputConnection
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import org.osiris.android.ime.ai.EnhanceIntent
+import org.osiris.android.ime.ai.LiteRtAutoEnhanceEngine
+import org.osiris.android.ime.ai.LocalModelStatus
+import org.osiris.android.ime.bridge.GapDisposition
+import org.osiris.android.ime.bridge.LoopbackSubstrateDispatcher
+import org.osiris.android.ime.bridge.SubstrateHealthSnapshot
+import org.osiris.android.ime.bridge.SubstrateTarget
+import org.osiris.android.ime.cloud.CloudFrontierClient
+import org.osiris.android.ime.cloud.CloudProvider
+import org.osiris.android.ime.cloud.SovereignApiKeyVault
+import org.osiris.android.ime.governance.Sys021ReceiptLedger
+import org.osiris.android.ime.governance.Sys021TextSanitizer
+import org.osiris.android.ime.prefs.ImeThemePalette
+import org.osiris.android.ime.privacy.PrivacyDecision
+
+data class ReviewedDiffProposal(
+    val originalText: String,
+    val proposedText: String,
+    val selectionStart: Int,
+    val selectionEnd: Int,
+    val hadExplicitSelection: Boolean,
+    val isStreaming: Boolean,
+    val sourceBadge: String,
+    val receiptHashPrefix: String,
+    val dispositionLabel: String = "INSERT_REVIEWED_PROMPT"
+)
+
+data class HudUiState(
+    val selectedSubstrate: SubstrateTarget = SubstrateTarget.ALPHA_ON_DEVICE,
+    val selectedIntent: EnhanceIntent = EnhanceIntent.POLISH_PROMPT,
+    val modelStatus: LocalModelStatus = LocalModelStatus(),
+    val health: SubstrateHealthSnapshot = SubstrateHealthSnapshot(),
+    val activeDiff: ReviewedDiffProposal? = null,
+    val errorBanner: String? = null,
+    val cloudKeyConfigured: Boolean = false
+)
+
+class DualSubstrateHudController(
+    private val scope: CoroutineScope,
+    private val liteRtEngine: LiteRtAutoEnhanceEngine,
+    private val dispatcher: LoopbackSubstrateDispatcher,
+    private val receiptLedger: Sys021ReceiptLedger,
+    private val cloudClient: CloudFrontierClient,
+    private val apiKeyVault: SovereignApiKeyVault,
+    private val activeProviderSupplier: () -> CloudProvider
+) {
+    private val _state = MutableStateFlow(HudUiState())
+    val state: StateFlow<HudUiState> = _state.asStateFlow()
+
+    private var activeJob: Job? = null
+
+    fun refreshLoopbackAndModelHealth() {
+        scope.launch {
+            val health = dispatcher.probeHealth()
+            val model = liteRtEngine.ensureLoaded()
+            val keySealed = apiKeyVault.hasKey(activeProviderSupplier())
+            _state.update { it.copy(health = health, modelStatus = model, cloudKeyConfigured = keySealed) }
+        }
+    }
+
+    fun cycleSubstrateTarget() {
+        _state.update { cur ->
+            val next = when (cur.selectedSubstrate) {
+                SubstrateTarget.ALPHA_ON_DEVICE -> SubstrateTarget.ALPHA_TERMUX_8765
+                SubstrateTarget.ALPHA_TERMUX_8765 -> SubstrateTarget.BETA_WORKSTATION_8790
+                SubstrateTarget.BETA_WORKSTATION_8790 -> SubstrateTarget.CLOUD_FRONTIER_HTTPS
+                SubstrateTarget.CLOUD_FRONTIER_HTTPS -> SubstrateTarget.ALPHA_ON_DEVICE
+            }
+            cur.copy(
+                selectedSubstrate = next,
+                errorBanner = null,
+                cloudKeyConfigured = apiKeyVault.hasKey(activeProviderSupplier())
+            )
+        }
+    }
+
+    fun cycleEnhanceIntent() {
+        _state.update { cur ->
+            val all = EnhanceIntent.entries
+            val next = all[(cur.selectedIntent.ordinal + 1) % all.size]
+            cur.copy(selectedIntent = next)
+        }
+    }
+
+    fun stageTerminalSlashMacro(macroText: String, privacyDecision: PrivacyDecision) {
+        if (privacyDecision.bypass || !privacyDecision.aiAndLoopbackAllowed) return
+        val receipt = receiptLedger.mintReceipt(
+            surfaceTrust = privacyDecision.surfaceTrust,
+            targetPackage = privacyDecision.targetPackage,
+            selectionStart = 0,
+            selectionEnd = 0,
+            mode = "terminal_macro",
+            sanitizedPayloadText = macroText
+        )
+        _state.update {
+            it.copy(
+                errorBanner = null,
+                activeDiff = ReviewedDiffProposal(
+                    originalText = "",
+                    proposedText = macroText,
+                    selectionStart = 0,
+                    selectionEnd = 0,
+                    hadExplicitSelection = false,
+                    isStreaming = false,
+                    sourceBadge = "SOVEREIGN_MACRO",
+                    receiptHashPrefix = receipt.eventHash.take(12)
+                )
+            )
+        }
+    }
+
+    fun submitSelectedTextForProcessing(
+        ic: InputConnection?,
+        privacyDecision: PrivacyDecision,
+        mode: String
+    ) {
+        if (privacyDecision.bypass || !privacyDecision.aiAndLoopbackAllowed) {
+            _state.update {
+                it.copy(errorBanner = "Blocked: zero-telemetry privacy shield active.")
+            }
+            return
+        }
+        if (ic == null) return
+
+        val extracted = ic.getExtractedText(ExtractedTextRequest(), 0)
+        val selStart = extracted?.selectionStart?.coerceAtLeast(0) ?: 0
+        val selEnd = extracted?.selectionEnd?.coerceAtLeast(0) ?: 0
+        val minSel = minOf(selStart, selEnd)
+        val maxSel = maxOf(selStart, selEnd)
+
+        val explicitSelection = ic.getSelectedText(0)?.toString().orEmpty()
+        val hasSelection = explicitSelection.isNotBlank()
+        val sourceDraft = if (hasSelection) {
+            explicitSelection
+        } else {
+            extracted?.text?.toString().orEmpty()
+        }
+
+        val sanitized = Sys021TextSanitizer.sanitize(sourceDraft).cleanText.trim()
+        if (sanitized.isEmpty()) {
+            _state.update {
+                it.copy(errorBanner = "Highlight text or type a draft before tapping Enhance.")
+            }
+            return
+        }
+
+        activeJob?.cancel()
+        activeJob = scope.launch {
+            try {
+                val receipt = receiptLedger.mintReceipt(
+                    surfaceTrust = privacyDecision.surfaceTrust,
+                    targetPackage = privacyDecision.targetPackage,
+                    selectionStart = minSel,
+                    selectionEnd = maxSel,
+                    mode = mode,
+                    sanitizedPayloadText = sanitized
+                )
+
+                val target = _state.value.selectedSubstrate
+                val intent = _state.value.selectedIntent
+
+                if (mode == "advance") {
+                    _state.update {
+                        it.copy(
+                            errorBanner = null,
+                            activeDiff = ReviewedDiffProposal(
+                                originalText = sanitized,
+                                proposedText = "Running CapabilityGapAnalyzer & β:8790 (k<=3)…",
+                                selectionStart = minSel,
+                                selectionEnd = maxSel,
+                                hadExplicitSelection = hasSelection,
+                                isStreaming = true,
+                                sourceBadge = "β:8790 ADVANCE",
+                                receiptHashPrefix = receipt.eventHash.take(12),
+                                dispositionLabel = "CAPABILITY_PREFLIGHT"
+                            )
+                        )
+                    }
+                    val steps = dispatcher.dispatchBeta8790BoundedAdvance(
+                        seedPrompt = sanitized,
+                        requestedSteps = 3
+                    ) { stepText ->
+                        receiptLedger.mintReceipt(
+                            surfaceTrust = privacyDecision.surfaceTrust,
+                            targetPackage = privacyDecision.targetPackage,
+                            selectionStart = minSel,
+                            selectionEnd = maxSel,
+                            mode = "advance",
+                            sanitizedPayloadText = stepText
+                        )
+                    }
+                    val finalStep = steps.last()
+                    _state.update {
+                        it.copy(
+                            activeDiff = ReviewedDiffProposal(
+                                originalText = sanitized,
+                                proposedText = finalStep.proposedText,
+                                selectionStart = minSel,
+                                selectionEnd = maxSel,
+                                hadExplicitSelection = hasSelection,
+                                isStreaming = false,
+                                sourceBadge = "β:8790 (k=${finalStep.iteration}/3)",
+                                receiptHashPrefix = finalStep.actionFingerprint
+                                    .ifEmpty { receipt.eventHash }.take(12),
+                                dispositionLabel = if (finalStep.disposition == GapDisposition.READY) {
+                                    "INSERT_REVIEWED_PROMPT"
+                                } else {
+                                    "HALTED: ${finalStep.disposition.name}"
+                                }
+                            )
+                        )
+                    }
+                    return@launch
+                }
+
+                when (target) {
+                    SubstrateTarget.ALPHA_ON_DEVICE -> {
+                        val modelStatus = liteRtEngine.ensureLoaded()
+                        if (modelStatus.ready) {
+                            _state.update {
+                                it.copy(
+                                    errorBanner = null,
+                                    modelStatus = modelStatus,
+                                    activeDiff = ReviewedDiffProposal(
+                                        originalText = sanitized,
+                                        proposedText = "",
+                                        selectionStart = minSel,
+                                        selectionEnd = maxSel,
+                                        hadExplicitSelection = hasSelection,
+                                        isStreaming = true,
+                                        sourceBadge = modelStatus.accelerator.name,
+                                        receiptHashPrefix = receipt.eventHash.take(12)
+                                    )
+                                )
+                            }
+                            liteRtEngine.streamAutoEnhance(sanitized, intent).collect { partial ->
+                                _state.update { cur ->
+                                    cur.copy(
+                                        activeDiff = cur.activeDiff?.copy(proposedText = partial)
+                                    )
+                                }
+                            }
+                            _state.update { cur ->
+                                cur.copy(activeDiff = cur.activeDiff?.copy(isStreaming = false))
+                            }
+                        } else {
+                            val fallbackText = dispatcher.dispatchAlpha8765Enhance(
+                                cleanPrompt = sanitized,
+                                intentName = intent.name,
+                                receipt = receipt
+                            )
+                            _state.update {
+                                it.copy(
+                                    errorBanner = null,
+                                    activeDiff = ReviewedDiffProposal(
+                                        originalText = sanitized,
+                                        proposedText = fallbackText,
+                                        selectionStart = minSel,
+                                        selectionEnd = maxSel,
+                                        hadExplicitSelection = hasSelection,
+                                        isStreaming = false,
+                                        sourceBadge = "α:8765 FALLBACK",
+                                        receiptHashPrefix = receipt.eventHash.take(12)
+                                    )
+                                )
+                            }
+                        }
+                    }
+
+                    SubstrateTarget.ALPHA_TERMUX_8765 -> {
+                        val enhanced = dispatcher.dispatchAlpha8765Enhance(
+                            cleanPrompt = sanitized,
+                            intentName = intent.name,
+                            receipt = receipt
+                        )
+                        _state.update {
+                            it.copy(
+                                errorBanner = null,
+                                activeDiff = ReviewedDiffProposal(
+                                    originalText = sanitized,
+                                    proposedText = enhanced,
+                                    selectionStart = minSel,
+                                    selectionEnd = maxSel,
+                                    hadExplicitSelection = hasSelection,
+                                    isStreaming = false,
+                                    sourceBadge = "α:8765 LOOPBACK",
+                                    receiptHashPrefix = receipt.eventHash.take(12)
+                                )
+                            )
+                        }
+                    }
+
+                    SubstrateTarget.BETA_WORKSTATION_8790 -> {
+                        val steps = dispatcher.dispatchBeta8790BoundedAdvance(
+                            seedPrompt = sanitized,
+                            requestedSteps = 1
+                        ) { receipt }
+                        val single = steps.last()
+                        _state.update {
+                            it.copy(
+                                errorBanner = null,
+                                activeDiff = ReviewedDiffProposal(
+                                    originalText = sanitized,
+                                    proposedText = single.proposedText,
+                                    selectionStart = minSel,
+                                    selectionEnd = maxSel,
+                                    hadExplicitSelection = hasSelection,
+                                    isStreaming = false,
+                                    sourceBadge = "β:8790 RTX-5070Ti",
+                                    receiptHashPrefix = receipt.eventHash.take(12)
+                                )
+                            )
+                        }
+                    }
+
+                    SubstrateTarget.CLOUD_FRONTIER_HTTPS -> {
+                        val provider = activeProviderSupplier()
+                        val enhanced = cloudClient.enhanceOverHttps(
+                            provider = provider,
+                            cleanPrompt = sanitized,
+                            intent = intent,
+                            receipt = receipt
+                        )
+                        _state.update {
+                            it.copy(
+                                errorBanner = null,
+                                activeDiff = ReviewedDiffProposal(
+                                    originalText = sanitized,
+                                    proposedText = enhanced,
+                                    selectionStart = minSel,
+                                    selectionEnd = maxSel,
+                                    hadExplicitSelection = hasSelection,
+                                    isStreaming = false,
+                                    sourceBadge = "☁ ${provider.name}",
+                                    receiptHashPrefix = receipt.eventHash.take(12)
+                                )
+                            )
+                        }
+                    }
+                }
+            } catch (err: Throwable) {
+                _state.update {
+                    it.copy(
+                        activeDiff = null,
+                        errorBanner = err.message ?: "Auto-Enhance dispatch failed"
+                    )
+                }
+            }
+        }
+    }
+
+    fun insertExplicitlySelectedResult(ic: InputConnection?) {
+        val proposal = _state.value.activeDiff ?: return
+        if (proposal.isStreaming || proposal.proposedText.isBlank()) return
+        if (ic != null) {
+            ic.beginBatchEdit()
+            try {
+                if (proposal.hadExplicitSelection && proposal.selectionEnd > proposal.selectionStart) {
+                    ic.setSelection(proposal.selectionStart, proposal.selectionEnd)
+                } else if (proposal.originalText.isNotEmpty()) {
+                    val cur = ic.getExtractedText(ExtractedTextRequest(), 0)
+                    val len = cur?.text?.length ?: 0
+                    if (len > 0) ic.setSelection(0, len)
+                }
+                ic.commitText(proposal.proposedText, 1)
+            } finally {
+                ic.endBatchEdit()
+            }
+        }
+        clearEphemeralBuffers()
+    }
+
+    fun clearEphemeralBuffers() {
+        activeJob?.cancel()
+        activeJob = null
+        scope.launch { liteRtEngine.cancelInFlight() }
+        _state.update { it.copy(activeDiff = null, errorBanner = null) }
+    }
+}
+
+@Composable
+fun DualSubstrateTerminalHudStrip(
+    controller: DualSubstrateHudController,
+    privacyDecision: PrivacyDecision,
+    showTerminalMacros: Boolean,
+    palette: ImeThemePalette,
+    inputConnectionProvider: () -> InputConnection?
+) {
+    val uiState by controller.state.collectAsState()
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(palette.ribbonBackground)
+    ) {
+        AnimatedVisibility(visible = uiState.activeDiff != null) {
+            uiState.activeDiff?.let { diff ->
+                ReviewedPromptDiffCard(
+                    proposal = diff,
+                    palette = palette,
+                    onAcceptInsert = {
+                        controller.insertExplicitlySelectedResult(inputConnectionProvider())
+                    },
+                    onRevertDiscard = {
+                        controller.clearEphemeralBuffers()
+                    }
+                )
+            }
+        }
+
+        uiState.errorBanner?.let { msg ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xFF3B1219))
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(msg, color = Color(0xFFFCA5A5), fontSize = 11.sp, modifier = Modifier.weight(1f))
+                Text(
+                    text = "✕",
+                    color = Color(0xFFFCA5A5),
+                    fontSize = 12.sp,
+                    modifier = Modifier
+                        .padding(start = 8.dp)
+                        .clickable { controller.clearEphemeralBuffers() }
+                )
+            }
+        }
+
+        if (!privacyDecision.bypass && (showTerminalMacros || uiState.activeDiff == null)) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                val dotColor = when (uiState.selectedSubstrate) {
+                    SubstrateTarget.ALPHA_ON_DEVICE ->
+                        if (uiState.modelStatus.ready) Color(0xFF10B981) else Color(0xFFF59E0B)
+                    SubstrateTarget.ALPHA_TERMUX_8765 ->
+                        if (uiState.health.alphaHud8765Listening) Color(0xFF10B981) else Color(0xFFEF4444)
+                    SubstrateTarget.BETA_WORKSTATION_8790 ->
+                        if (uiState.health.betaWorker8790Reachable) Color(0xFF38BDF8) else Color(0xFFEF4444)
+                    SubstrateTarget.CLOUD_FRONTIER_HTTPS ->
+                        if (uiState.cloudKeyConfigured) Color(0xFFA78BFA) else Color(0xFFF59E0B)
+                }
+
+                HudPill(
+                    palette = palette,
+                    highlighted = true,
+                    onClick = {
+                        controller.cycleSubstrateTarget()
+                        controller.refreshLoopbackAndModelHealth()
+                    }
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(dotColor)
+                        )
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            text = uiState.selectedSubstrate.label,
+                            color = palette.keyLabelPrimary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+
+                HudPill(
+                    palette = palette,
+                    onClick = { controller.cycleEnhanceIntent() }
+                ) {
+                    Text(
+                        text = "Mode: ${uiState.selectedIntent.label}",
+                        color = palette.keyLabelSecondary,
+                        fontSize = 11.sp
+                    )
+                }
+
+                HudPill(
+                    palette = palette,
+                    highlighted = true,
+                    onClick = {
+                        controller.submitSelectedTextForProcessing(
+                            ic = inputConnectionProvider(),
+                            privacyDecision = privacyDecision,
+                            mode = "enhance"
+                        )
+                    }
+                ) {
+                    Text(
+                        text = "✨ Enhance",
+                        color = palette.keyLabelPrimary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+
+                HudPill(
+                    palette = palette,
+                    onClick = {
+                        controller.submitSelectedTextForProcessing(
+                            ic = inputConnectionProvider(),
+                            privacyDecision = privacyDecision,
+                            mode = "advance"
+                        )
+                    }
+                ) {
+                    Text(
+                        text = "⚡ Advance (k<=3)",
+                        color = Color(0xFF38BDF8),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+
+                if (showTerminalMacros) {
+                    listOf("/status", "/legit list", "/audit").forEach { macro ->
+                        HudPill(
+                            palette = palette,
+                            onClick = {
+                                controller.stageTerminalSlashMacro(macro, privacyDecision)
+                            }
+                        ) {
+                            Text(
+                                text = macro,
+                                color = palette.keyLabelPrimary,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReviewedPromptDiffCard(
+    proposal: ReviewedDiffProposal,
+    palette: ImeThemePalette,
+    onAcceptInsert: () -> Unit,
+    onRevertDiscard: () -> Unit
+) {
+    Surface(
+        color = palette.keyboardBackground,
+        border = BorderStroke(1.dp, palette.actionKeyContainer),
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 8.dp, vertical = 4.dp)
+    ) {
+        Column(modifier = Modifier.padding(10.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "${proposal.dispositionLabel} • ${proposal.sourceBadge}",
+                    color = Color(0xFF38BDF8),
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = "SYS-021 #${proposal.receiptHashPrefix}",
+                    color = palette.keyLabelSecondary,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 10.sp
+                )
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 6.dp)
+                    .heightIn(max = 96.dp)
+                    .verticalScroll(rememberScrollState())
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(palette.alphaKeyContainer)
+                    .padding(8.dp)
+            ) {
+                val annotated = buildWordDiffAnnotatedString(
+                    original = proposal.originalText,
+                    proposed = proposal.proposedText
+                )
+                Text(
+                    text = annotated,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 12.sp,
+                    lineHeight = 16.sp
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedButton(
+                    onClick = onRevertDiscard,
+                    border = BorderStroke(1.dp, palette.keyBorder)
+                ) {
+                    Text("Revert", color = palette.keyLabelSecondary, fontSize = 12.sp)
+                }
+                Spacer(Modifier.width(8.dp))
+                Button(
+                    onClick = onAcceptInsert,
+                    enabled = !proposal.isStreaming &&
+                        proposal.proposedText.isNotBlank() &&
+                        proposal.dispositionLabel == "INSERT_REVIEWED_PROMPT",
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = palette.actionKeyContainer
+                    )
+                ) {
+                    Text(
+                        text = if (proposal.isStreaming) "Synthesizing…" else "Insert (No Submit)",
+                        color = palette.actionKeyLabel,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HudPill(
+    palette: ImeThemePalette,
+    highlighted: Boolean = false,
+    onClick: () -> Unit,
+    content: @Composable () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = if (highlighted) palette.modifierKeyContainer else palette.alphaKeyContainer,
+        border = BorderStroke(1.dp, palette.keyBorder),
+        modifier = Modifier.clickable(onClick = onClick)
+    ) {
+        Box(modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)) {
+            content()
+        }
+    }
+}
+
+private fun buildWordDiffAnnotatedString(original: String, proposed: String) = buildAnnotatedString {
+    if (original.isNotBlank() && original != proposed) {
+        withStyle(
+            SpanStyle(
+                color = Color(0xFFF87171),
+                textDecoration = TextDecoration.LineThrough
+            )
+        ) {
+            append(original)
+        }
+        append("\n")
+    }
+    withStyle(
+        SpanStyle(
+            color = Color(0xFF34D399),
+            fontWeight = FontWeight.Medium
+        )
+    ) {
+        append(proposed.ifBlank { "…" })
+    }
+}

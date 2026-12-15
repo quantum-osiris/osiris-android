@@ -1,0 +1,293 @@
+package org.osiris.android.ime.bridge
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import org.json.JSONObject
+import org.osiris.android.ime.governance.GovernancePolicyException
+import org.osiris.android.ime.governance.Rfc8785Jcs
+import org.osiris.android.ime.governance.Sys021EvidenceReceipt
+import org.osiris.android.ime.governance.Sys021TextSanitizer
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.net.HttpURLConnection
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.net.URL
+import java.nio.charset.StandardCharsets
+
+enum class SubstrateTarget(val label: String) {
+    ALPHA_ON_DEVICE("α NPU/GPU"),
+    ALPHA_TERMUX_8765("α Loopback :8765"),
+    BETA_WORKSTATION_8790("β RTX-5070Ti :8790"),
+    CLOUD_FRONTIER_HTTPS("☁ Cloud HTTPS")
+}
+
+enum class GapDisposition {
+    READY,
+    BLOCKED,
+    NEEDS_CLARIFICATION,
+    NEEDS_CONTEXT,
+    NEEDS_POLICY,
+    WAITING_APPROVAL
+}
+
+data class SubstrateHealthSnapshot(
+    val alphaBridge8080Ready: Boolean = false,
+    val alphaHud8765Listening: Boolean = false,
+    val betaWorker8790Reachable: Boolean = false
+)
+
+data class AdvanceStepResult(
+    val iteration: Int,
+    val disposition: GapDisposition,
+    val proposedText: String,
+    val actionFingerprint: String
+)
+
+object Sys025StaticFirewall {
+    private val FORBIDDEN_CALL_REGEX = Regex(
+        pattern = """\b(eval|exec|compile|__import__)\s*\("""
+    )
+
+    fun assertSafePayload(cleanText: String) {
+        val match = FORBIDDEN_CALL_REGEX.find(cleanText)
+        if (match != null) {
+            throw GovernancePolicyException(
+                422,
+                "SYS-025 AST FIREWALL BLOCKED: forbidden primitive '${match.groupValues[1]}()'"
+            )
+        }
+    }
+}
+
+object CapabilityGapAnalyzer {
+    fun analyzeCandidate(cleanText: String, iteration: Int, maxIterations: Int): GapDisposition {
+        if (iteration < 1 || iteration > maxIterations) return GapDisposition.BLOCKED
+        if (cleanText.isBlank()) return GapDisposition.NEEDS_CONTEXT
+        if (cleanText.length < 4) return GapDisposition.NEEDS_CLARIFICATION
+        val destructive = Regex("""\b(rm\s+-rf|mkfs|dd\s+if=|adb\s+uninstall)\b""")
+        if (destructive.containsMatchIn(cleanText)) return GapDisposition.WAITING_APPROVAL
+        return GapDisposition.READY
+    }
+}
+
+class LoopbackSubstrateDispatcher {
+
+    companion object {
+        const val LOOPBACK_HOST = "127.0.0.1"
+        const val PORT_EDGE_BRIDGE = 8080
+        const val PORT_IME_HUD_LOCAL = 8765
+        const val PORT_NODE_BETA_WORKER = 8790
+
+        const val MAX_HUD_PAYLOAD_BYTES = 65_536
+        const val MAX_ADVANCE_ITERATIONS = 3
+        const val ADVANCE_TIMEOUT_MS = 120_000L
+
+        fun validateHud8765Headers(
+            transferEncoding: String?,
+            contentLength: Long?,
+            actualBytesSize: Int
+        ) {
+            if (transferEncoding?.contains("chunked", ignoreCase = true) == true) {
+                throw GovernancePolicyException(
+                    411,
+                    "HTTP 411: Chunked Transfer-Encoding forbidden on 127.0.0.1:8765"
+                )
+            }
+            if (contentLength == null || contentLength < 0L) {
+                throw GovernancePolicyException(
+                    411,
+                    "HTTP 411: Explicit Content-Length required on 127.0.0.1:8765"
+                )
+            }
+            if (contentLength > MAX_HUD_PAYLOAD_BYTES || actualBytesSize > MAX_HUD_PAYLOAD_BYTES) {
+                throw GovernancePolicyException(
+                    413,
+                    "HTTP 413: Payload exceeds 65536-byte ceiling on 127.0.0.1:8765"
+                )
+            }
+        }
+    }
+
+    suspend fun probeHealth(): SubstrateHealthSnapshot = withContext(Dispatchers.IO) {
+        val bridgeReady = checkHttp200("http://$LOOPBACK_HOST:$PORT_EDGE_BRIDGE/readyz")
+        val hudUp = checkTcpLoopback(PORT_IME_HUD_LOCAL)
+        val betaUp = checkTcpLoopback(PORT_NODE_BETA_WORKER)
+        SubstrateHealthSnapshot(
+            alphaBridge8080Ready = bridgeReady,
+            alphaHud8765Listening = hudUp,
+            betaWorker8790Reachable = betaUp
+        )
+    }
+
+    suspend fun dispatchAlpha8765Enhance(
+        cleanPrompt: String,
+        intentName: String,
+        receipt: Sys021EvidenceReceipt
+    ): String = withContext(Dispatchers.IO) {
+        Sys025StaticFirewall.assertSafePayload(cleanPrompt)
+
+        val bodyMap = mapOf(
+            "mode" to "enhance",
+            "intent" to intentName,
+            "prompt" to cleanPrompt,
+            "action_fingerprint" to receipt.eventHash,
+            "receipt" to mapOf(
+                "schema" to receipt.schema,
+                "event_hash" to receipt.eventHash,
+                "prev_hash" to receipt.prevHash,
+                "timestamp_ns" to receipt.timestampNs,
+                "monotonic_nonce" to receipt.monotonicNonce,
+                "surface_trust" to receipt.surfaceTrust,
+                "target_package" to receipt.targetPackage,
+                "cursor_selection" to receipt.cursorSelection,
+                "payload_sha256" to receipt.payloadSha256,
+                "signature_ed25519" to receipt.signatureEd25519Hex,
+                "signer_pubkey_ed25519" to receipt.signerPubKeyHex
+            )
+        )
+        val jcsBytes = Rfc8785Jcs.canonicalize(bodyMap).toByteArray(StandardCharsets.UTF_8)
+        validateHud8765Headers(
+            transferEncoding = null,
+            contentLength = jcsBytes.size.toLong(),
+            actualBytesSize = jcsBytes.size
+        )
+
+        val url = URL("http://$LOOPBACK_HOST:$PORT_IME_HUD_LOCAL/v1/ime/enhance")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 2_500
+            readTimeout = 15_000
+            doOutput = true
+            setFixedLengthStreamingMode(jcsBytes.size)
+            setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            setRequestProperty("X-Osiris-Event-Hash", receipt.eventHash)
+        }
+
+        try {
+            conn.outputStream.use { it.write(jcsBytes) }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val respText = stream?.bufferedReader(StandardCharsets.UTF_8)?.readText().orEmpty()
+            if (code !in 200..299) {
+                throw GovernancePolicyException(code, "α:8765 returned HTTP $code: $respText")
+            }
+            val json = JSONObject(respText)
+            Sys021TextSanitizer.sanitize(json.optString("enhanced_text", respText)).cleanText
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    suspend fun dispatchBeta8790BoundedAdvance(
+        seedPrompt: String,
+        requestedSteps: Int = 1,
+        mintStepReceipt: (stepText: String) -> Sys021EvidenceReceipt
+    ): List<AdvanceStepResult> = withContext(Dispatchers.IO) {
+        val boundedSteps = requestedSteps.coerceIn(1, MAX_ADVANCE_ITERATIONS)
+        val results = mutableListOf<AdvanceStepResult>()
+
+        withTimeout(ADVANCE_TIMEOUT_MS) {
+            var currentText = Sys021TextSanitizer.sanitize(seedPrompt).cleanText
+            for (k in 1..boundedSteps) {
+                Sys025StaticFirewall.assertSafePayload(currentText)
+                val disposition = CapabilityGapAnalyzer.analyzeCandidate(
+                    cleanText = currentText,
+                    iteration = k,
+                    maxIterations = MAX_ADVANCE_ITERATIONS
+                )
+                if (disposition != GapDisposition.READY) {
+                    results += AdvanceStepResult(
+                        iteration = k,
+                        disposition = disposition,
+                        proposedText = currentText,
+                        actionFingerprint = ""
+                    )
+                    break
+                }
+
+                val stepReceipt = mintStepReceipt(currentText)
+                val ndjsonPayload = Rfc8785Jcs.canonicalize(
+                    mapOf(
+                        "schema" to "osiris.ndjson-worker-req.v1",
+                        "mode" to "advance",
+                        "iteration" to k,
+                        "max_iterations" to boundedSteps,
+                        "prompt" to currentText,
+                        "action_fingerprint" to stepReceipt.eventHash,
+                        "signature_ed25519" to stepReceipt.signatureEd25519Hex,
+                        "signer_pubkey_ed25519" to stepReceipt.signerPubKeyHex,
+                        "timestamp_ns" to stepReceipt.timestampNs,
+                        "monotonic_nonce" to stepReceipt.monotonicNonce
+                    )
+                )
+                val payloadBytes = ndjsonPayload.toByteArray(StandardCharsets.UTF_8)
+                if (payloadBytes.size > MAX_HUD_PAYLOAD_BYTES) {
+                    throw GovernancePolicyException(413, "NDJSON capsule exceeds 64 KiB cap")
+                }
+
+                val responseLine = sendSingleNdjsonLine8790(ndjsonPayload)
+                val respJson = JSONObject(responseLine)
+                val remoteDisp = runCatching {
+                    GapDisposition.valueOf(respJson.optString("disposition", "READY"))
+                }.getOrDefault(GapDisposition.BLOCKED)
+
+                val nextProposed = Sys021TextSanitizer.sanitize(
+                    respJson.optString("proposed_prompt", currentText)
+                ).cleanText
+
+                results += AdvanceStepResult(
+                    iteration = k,
+                    disposition = remoteDisp,
+                    proposedText = nextProposed,
+                    actionFingerprint = stepReceipt.eventHash
+                )
+
+                if (remoteDisp != GapDisposition.READY) break
+                currentText = nextProposed
+            }
+        }
+        results
+    }
+
+    private fun sendSingleNdjsonLine8790(ndjsonLine: String): String {
+        val loopbackAddr = InetAddress.getByName(LOOPBACK_HOST)
+        Socket().use { socket ->
+            socket.connect(InetSocketAddress(loopbackAddr, PORT_NODE_BETA_WORKER), 2_500)
+            socket.soTimeout = 35_000
+            val out = socket.getOutputStream()
+            out.write("$ndjsonLine\n".toByteArray(StandardCharsets.UTF_8))
+            out.flush()
+
+            val reader = BufferedReader(
+                InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8)
+            )
+            return reader.readLine()
+                ?: throw GovernancePolicyException(502, "Empty NDJSON reply from β:8790")
+        }
+    }
+
+    private fun checkHttp200(urlString: String): Boolean = try {
+        val conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 700
+            readTimeout = 700
+        }
+        val ok = conn.responseCode == 200
+        conn.disconnect()
+        ok
+    } catch (_: Exception) {
+        false
+    }
+
+    private fun checkTcpLoopback(port: Int): Boolean = try {
+        Socket().use { s ->
+            s.connect(InetSocketAddress(InetAddress.getByName(LOOPBACK_HOST), port), 450)
+            true
+        }
+    } catch (_: Exception) {
+        false
+    }
+}
