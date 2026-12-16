@@ -39,3 +39,21 @@ object KeyboardContextClassifier {
         "127.0.0.1:"
     )
 }
+
+/**
+ * When the completion bar may read the text before the cursor.
+ *
+ * Reading is allowed only while the AOSP completion bar is actually shown:
+ * never in a sensitive-bypass field (passwords, OTP, PIN, manual shield),
+ * never in terminal contexts (they show shell snippets, not completions) and
+ * never while the tool drawer is hidden.
+ */
+object CompletionReadPolicy {
+    fun mayReadTextBeforeCursor(
+        sensitiveBypass: Boolean,
+        contextKind: KeyboardContextKind,
+        completionBarVisible: Boolean
+    ): Boolean = !sensitiveBypass &&
+        contextKind == KeyboardContextKind.PROSE &&
+        completionBarVisible
+}

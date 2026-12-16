@@ -24,6 +24,7 @@ enum class BypassReason {
     NUMBER_PASSWORD_VARIATION,
     NO_PERSONALIZED_LEARNING_FLAG,
     SENSITIVE_AUTOFILL_HINT,
+    SENSITIVE_FIELD_HINT,
     HOST_WINDOW_FLAG_SECURE
 }
 
@@ -141,6 +142,28 @@ object PrivacyInputFilter {
         "creditcardexpirationdate"
     )
 
+    /**
+     * Field labels that mark a secret even when the app did not use a password
+     * input type (common for OTP, PIN and card fields). Matched against the
+     * editor's hint text, field name and label after splitting snake_case,
+     * kebab-case and camelCase into words.
+     */
+    private val SENSITIVE_FIELD_HINT = Regex(
+        "\\b(pass ?word|passcode|passphrase|pin|otp|one ?time|verification code|security code|" +
+            "auth(entication)? code|2fa|mfa|cvv|cvc|card number|ssn|social security)\\b"
+    )
+
+    /** Splits identifiers like "otpInput" / "et_pin" into words and lowercases them. */
+    internal fun normalizeFieldHint(raw: String): String =
+        raw.replace(Regex("([a-z])([A-Z])"), "$1 $2")
+            .replace(Regex("[_\\-.:/]+"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .lowercase()
+
+    fun isSensitiveFieldHint(raw: String?): Boolean =
+        !raw.isNullOrBlank() && SENSITIVE_FIELD_HINT.containsMatchIn(normalizeFieldHint(raw))
+
     data class PolicyOptions(
         val allowVerifiedTermuxRawInput: Boolean = true,
         val allowTermuxNoPersonalizedFlag: Boolean = true,
@@ -155,7 +178,8 @@ object PrivacyInputFilter {
         autofillHints: Array<String>? = null,
         hostWindowFlags: Int = 0,
         isVerifiedSovereignTerminalHost: Boolean = false,
-        policy: PolicyOptions = PolicyOptions()
+        policy: PolicyOptions = PolicyOptions(),
+        fieldHints: List<String?> = emptyList()
     ): PrivacyDecision {
         val pkg = packageName?.trim().orEmpty()
 
@@ -173,6 +197,9 @@ object PrivacyInputFilter {
             }
         ) {
             return bypassDecision(pkg, BypassReason.SENSITIVE_AUTOFILL_HINT)
+        }
+        if (fieldHints.any { isSensitiveFieldHint(it) }) {
+            return bypassDecision(pkg, BypassReason.SENSITIVE_FIELD_HINT)
         }
 
         val cls = inputType and InputType.TYPE_MASK_CLASS
@@ -247,7 +274,12 @@ object PrivacyInputFilter {
             autofillHints = autofillHints,
             hostWindowFlags = hostWindowFlags,
             isVerifiedSovereignTerminalHost = hostSnapshot.trustedSovereignHost,
-            policy = policy
+            policy = policy,
+            fieldHints = listOf(
+                editorInfo.hintText?.toString(),
+                editorInfo.fieldName,
+                editorInfo.label?.toString()
+            )
         )
     }
 

@@ -129,6 +129,8 @@ class DualSubstrateHudController(
     fun invalidateSession() {
         sessionCounter.incrementAndGet()
         clearEphemeralBuffers()
+        // A HORUS draft awaiting authorization is bound to the editor it came from.
+        horusTaskController.onEditorChanged()
     }
 
     private var activeJob: Job? = null
@@ -495,6 +497,7 @@ fun DualSubstrateTerminalHudStrip(
     terminalContext: Boolean = false
 ) {
     val uiState by controller.state.collectAsState()
+    val task by controller.horusTask.collectAsState()
 
     Column(
         modifier = Modifier
@@ -578,7 +581,12 @@ fun DualSubstrateTerminalHudStrip(
                         )
                         Spacer(Modifier.width(5.dp))
                         Text(
-                            text = uiState.selectedSubstrate.label,
+                            text = HudChipLabels.substrateChip(
+                                target = uiState.selectedSubstrate,
+                                health = uiState.health,
+                                localModelReady = uiState.modelStatus.ready,
+                                cloudKeyConfigured = uiState.cloudKeyConfigured
+                            ),
                             color = palette.keyLabelPrimary,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold
@@ -609,7 +617,7 @@ fun DualSubstrateTerminalHudStrip(
                     }
                 ) {
                     Text(
-                        text = "✨ Enhance",
+                        text = HudChipLabels.enhanceChip(uiState.selectedSubstrate),
                         color = palette.keyLabelPrimary,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold
@@ -627,7 +635,7 @@ fun DualSubstrateTerminalHudStrip(
                     }
                 ) {
                     Text(
-                        text = "⚡ Advance (k<=3)",
+                        text = HudChipLabels.ADVANCE_CHIP,
                         color = Color(0xFF38BDF8),
                         fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold
@@ -635,12 +643,21 @@ fun DualSubstrateTerminalHudStrip(
                 }
 
                 // ACT-10: HORUS task lifecycle — operator-visible state pill
-                val task = controller.horusTask.value
+                // (collected as state so every transition recomposes the strip)
+                if (task.state == HorusTaskState.DRAFT && task.detail.isNotEmpty()) {
+                    HudPill(palette = palette, onClick = {}) {
+                        Text(task.detail, color = palette.keyLabelSecondary, fontSize = 11.sp)
+                    }
+                }
                 if (task.state != HorusTaskState.DRAFT) {
                     HudPill(palette = palette, onClick = {}) {
+                        val showDetail = task.state in setOf(
+                            HorusTaskState.FAILED, HorusTaskState.BLOCKED, HorusTaskState.CANCELLED
+                        ) && task.detail.isNotEmpty()
                         Text(
                             text = "🎯 HORUS: ${task.state.label}" +
-                                (task.taskId?.let { " #$it" } ?: ""),
+                                (task.taskId?.let { " #$it" } ?: "") +
+                                (if (showDetail) " · ${task.detail.take(80)}" else ""),
                             color = when (task.state) {
                                 HorusTaskState.VERIFIED -> Color(0xFF34D399)
                                 HorusTaskState.FAILED, HorusTaskState.BLOCKED -> Color(0xFFF87171)
@@ -659,12 +676,14 @@ fun DualSubstrateTerminalHudStrip(
                             onClick = {
                                 controller.horusTaskController.authorizeAndSubmit(
                                     surfaceTrust = privacyDecision.surfaceTrust,
-                                    targetPackage = privacyDecision.targetPackage
+                                    targetPackage = privacyDecision.targetPackage,
+                                    currentSessionId = controller.currentSession()
                                 )
                             }
                         ) {
                             Text(
-                                text = "▶ Authorize Task (explicit)",
+                                text = HudChipLabels.authorizeChip(task.draft),
+                                fontFamily = FontFamily.Monospace,
                                 color = Color(0xFFFBBF24),
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold
@@ -683,10 +702,15 @@ fun DualSubstrateTerminalHudStrip(
                         // begin a HORUS task from the current editor draft;
                         // lands in AWAITING_AUTHORIZATION, never auto-executes
                         val ic = inputConnectionProvider()
-                        val draft = ic?.getSelectedText(0)?.toString()
+                        // Some editors return "" instead of null when nothing is selected.
+                        val draft = ic?.getSelectedText(0)?.toString()?.takeUnless { it.isBlank() }
                             ?: ic?.getTextBeforeCursor(1500, 0)?.toString()
                             ?: ""
-                        controller.horusTaskController.beginTask(draft.trim())
+                        controller.horusTaskController.beginTask(
+                            draft = draft,
+                            sourcePackage = privacyDecision.targetPackage,
+                            sessionId = controller.currentSession()
+                        )
                     }
                 ) {
                     Text("🎯 Task", color = Color(0xFFA78BFA), fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
