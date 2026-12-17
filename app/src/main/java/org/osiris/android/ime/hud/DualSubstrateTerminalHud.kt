@@ -100,7 +100,9 @@ data class HudUiState(
     val health: SubstrateHealthSnapshot = SubstrateHealthSnapshot(),
     val activeDiff: ReviewedDiffProposal? = null,
     val errorBanner: String? = null,
-    val cloudKeyConfigured: Boolean = false
+    val cloudKeyConfigured: Boolean = false,
+    /** "enhance" or "advance" while a send beyond the handset waits for its second tap. */
+    val pendingOffHandsetConfirm: String? = null
 )
 
 class DualSubstrateHudController(
@@ -122,6 +124,9 @@ class DualSubstrateHudController(
     val state: StateFlow<HudUiState> = _state.asStateFlow()
 
     private val sessionCounter = java.util.concurrent.atomic.AtomicLong(0)
+
+    /** Two-tap confirmation before text leaves the handset (β:8790 or cloud). */
+    private val offHandsetGate = OffHandsetConfirmGate()
 
     fun currentSession(): Long = sessionCounter.get()
 
@@ -145,6 +150,7 @@ class DualSubstrateHudController(
     }
 
     fun cycleSubstrateTarget() {
+        offHandsetGate.reset()
         _state.update { cur ->
             val next = when (cur.selectedSubstrate) {
                 SubstrateTarget.ALPHA_ON_DEVICE -> SubstrateTarget.ALPHA_TERMUX_8765
@@ -155,6 +161,7 @@ class DualSubstrateHudController(
             cur.copy(
                 selectedSubstrate = next,
                 errorBanner = null,
+                pendingOffHandsetConfirm = null,
                 cloudKeyConfigured = apiKeyVault.hasKey(activeProviderSupplier())
             )
         }
@@ -202,6 +209,27 @@ class DualSubstrateHudController(
             }
             return
         }
+
+        // Text that leaves the handset (β:8790 workstation or cloud) needs a second tap.
+        val selectedNow = _state.value.selectedSubstrate
+        val gateOutcome = offHandsetGate.check(
+            mode = mode,
+            selected = selectedNow,
+            targetPackage = privacyDecision.targetPackage,
+            sessionId = sessionCounter.get()
+        )
+        if (gateOutcome == OffHandsetConfirmGate.Outcome.NEEDS_CONFIRMATION) {
+            _state.update {
+                it.copy(
+                    errorBanner = OffHandsetConfirmGate.confirmPrompt(
+                        mode, offHandsetGate.destinationFor(mode, selectedNow)
+                    ),
+                    pendingOffHandsetConfirm = mode
+                )
+            }
+            return
+        }
+        _state.update { it.copy(pendingOffHandsetConfirm = null, errorBanner = null) }
 
         activeJob?.cancel()
         val dispatchSession = sessionCounter.get()
@@ -484,7 +512,8 @@ class DualSubstrateHudController(
         activeJob?.cancel()
         activeJob = null
         scope.launch { liteRtEngine.cancelInFlight() }
-        _state.update { it.copy(activeDiff = null, errorBanner = null) }
+        offHandsetGate.reset()
+        _state.update { it.copy(activeDiff = null, errorBanner = null, pendingOffHandsetConfirm = null) }
     }
 }
 
@@ -498,6 +527,7 @@ fun DualSubstrateTerminalHudStrip(
 ) {
     val uiState by controller.state.collectAsState()
     val task by controller.horusTask.collectAsState()
+    val taskSurface = HorusTaskController.taskSurfaceAllowed(terminalContext, privacyDecision.surfaceTrust)
 
     Column(
         modifier = Modifier
@@ -617,7 +647,10 @@ fun DualSubstrateTerminalHudStrip(
                     }
                 ) {
                     Text(
-                        text = HudChipLabels.enhanceChip(uiState.selectedSubstrate),
+                        text = HudChipLabels.enhanceChip(
+                            target = uiState.selectedSubstrate,
+                            awaitingConfirm = uiState.pendingOffHandsetConfirm == OffHandsetConfirmGate.MODE_ENHANCE
+                        ),
                         color = palette.keyLabelPrimary,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold
@@ -635,7 +668,9 @@ fun DualSubstrateTerminalHudStrip(
                     }
                 ) {
                     Text(
-                        text = HudChipLabels.ADVANCE_CHIP,
+                        text = HudChipLabels.advanceChip(
+                            awaitingConfirm = uiState.pendingOffHandsetConfirm == OffHandsetConfirmGate.MODE_ADVANCE
+                        ),
                         color = Color(0xFF38BDF8),
                         fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold
@@ -669,7 +704,9 @@ fun DualSubstrateTerminalHudStrip(
                             fontWeight = FontWeight.SemiBold
                         )
                     }
-                    if (task.state == HorusTaskState.AWAITING_AUTHORIZATION) {
+                    // Authorization and new tasks are offered only in terminal apps;
+                    // the state pill and Cancel stay visible everywhere.
+                    if (taskSurface && task.state == HorusTaskState.AWAITING_AUTHORIZATION) {
                         HudPill(
                             palette = palette,
                             highlighted = true,
@@ -677,7 +714,8 @@ fun DualSubstrateTerminalHudStrip(
                                 controller.horusTaskController.authorizeAndSubmit(
                                     surfaceTrust = privacyDecision.surfaceTrust,
                                     targetPackage = privacyDecision.targetPackage,
-                                    currentSessionId = controller.currentSession()
+                                    currentSessionId = controller.currentSession(),
+                                    fromTerminal = taskSurface
                                 )
                             }
                         ) {
@@ -696,7 +734,7 @@ fun DualSubstrateTerminalHudStrip(
                         }
                     }
                 }
-                HudPill(
+                if (taskSurface) HudPill(
                     palette = palette,
                     onClick = {
                         // begin a HORUS task from the current editor draft;
@@ -709,7 +747,8 @@ fun DualSubstrateTerminalHudStrip(
                         controller.horusTaskController.beginTask(
                             draft = draft,
                             sourcePackage = privacyDecision.targetPackage,
-                            sessionId = controller.currentSession()
+                            sessionId = controller.currentSession(),
+                            fromTerminal = taskSurface
                         )
                     }
                 ) {

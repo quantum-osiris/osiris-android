@@ -53,15 +53,24 @@ object HudChipLabels {
         SubstrateTarget.BETA_WORKSTATION_8790, SubstrateTarget.CLOUD_FRONTIER_HTTPS -> true
     }
 
-    /** Enhance chip names its destination when the text leaves the handset. */
-    fun enhanceChip(target: SubstrateTarget): String = when (target) {
-        SubstrateTarget.BETA_WORKSTATION_8790 -> "✨ Enhance → β:8790"
-        SubstrateTarget.CLOUD_FRONTIER_HTTPS -> "✨ Enhance → ☁"
-        else -> "✨ Enhance"
+    /**
+     * Enhance chip names its destination when the text leaves the handset,
+     * and reads "Confirm" while that send waits for its second tap.
+     */
+    fun enhanceChip(target: SubstrateTarget, awaitingConfirm: Boolean = false): String {
+        val verb = if (awaitingConfirm) "✨ Confirm" else "✨ Enhance"
+        return when (target) {
+            SubstrateTarget.BETA_WORKSTATION_8790 -> "$verb → β:8790"
+            SubstrateTarget.CLOUD_FRONTIER_HTTPS -> "$verb → ☁"
+            else -> "✨ Enhance"
+        }
     }
 
     /** Advance always runs on β:8790, whatever substrate chip is selected. */
     const val ADVANCE_CHIP = "⚡ Advance → β:8790 (k<=3)"
+
+    fun advanceChip(awaitingConfirm: Boolean = false): String =
+        if (awaitingConfirm) "⚡ Confirm → β:8790 (k<=3)" else ADVANCE_CHIP
 
     /** Authorization chip shows exactly what will be submitted. */
     fun authorizeChip(draft: String): String =

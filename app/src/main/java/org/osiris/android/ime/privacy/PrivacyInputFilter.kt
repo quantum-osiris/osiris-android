@@ -49,6 +49,13 @@ class SovereignHostVerifier(
     private val context: Context,
     private val additionalPinnedCertDigests: Set<String> = emptySet()
 ) {
+    /**
+     * Certificate digests the operator pinned on this device in IME settings
+     * (for example a self-built Termux). Updated from preferences.
+     */
+    @Volatile
+    var operatorPinnedCertDigests: Set<String> = emptySet()
+
     companion object {
         const val OSIRIS_BRIDGE_CERT_SHA256 =
             "94b33f7cb98c709205b4ae5a86a7bf8d10e09f57377f528e40efadf1a8152f5a"
@@ -61,6 +68,26 @@ class SovereignHostVerifier(
             "org.osiris.android.nexus",
             "com.osiris.edge.bridge"
         )
+
+        /**
+         * Accepts "ab12…" or apksigner/keytool style "AB:12:…" and returns 64
+         * lowercase hex characters, or null when it is not a SHA-256 digest.
+         */
+        fun normalizeCertDigest(raw: String?): String? {
+            val hex = raw?.replace(Regex("[\\s:]"), "")?.lowercase() ?: return null
+            return if (hex.length == 64 && hex.all { it in '0'..'9' || it in 'a'..'f' }) hex else null
+        }
+
+        /**
+         * Pure trust rule: the package must be a sovereign terminal package AND
+         * its signing certificate must be one of [trustedCerts]. There is no
+         * fallback for an unknown certificate, so a look-alike "com.termux"
+         * signed by anyone else is a standard app.
+         */
+        fun isTrustedHost(packageName: String, certHex: String?, trustedCerts: Set<String>): Boolean {
+            val cert = normalizeCertDigest(certHex) ?: return false
+            return packageName in SOVEREIGN_TERMINAL_PACKAGES && cert in trustedCerts
+        }
     }
 
     fun inspectHost(packageName: String): HostVerificationSnapshot {
@@ -75,11 +102,11 @@ class SovereignHostVerifier(
             add(OSIRIS_BRIDGE_CERT_SHA256)
             add(TERMUX_FDROID_CERT_SHA256)
             if (selfCertHex != null) add(selfCertHex)
-            addAll(additionalPinnedCertDigests.map { it.lowercase() })
+            additionalPinnedCertDigests.mapNotNullTo(this) { normalizeCertDigest(it) }
+            operatorPinnedCertDigests.mapNotNullTo(this) { normalizeCertDigest(it) }
         }
 
-        val isTrusted = packageName in SOVEREIGN_TERMINAL_PACKAGES &&
-            (certHex in trustedCerts || (packageName == "com.termux" && certHex.length == 64))
+        val isTrusted = isTrustedHost(packageName, certHex, trustedCerts)
 
         return HostVerificationSnapshot(
             packageName = packageName,
@@ -282,6 +309,13 @@ object PrivacyInputFilter {
             )
         )
     }
+
+    /**
+     * The keyboard's own window is made FLAG_SECURE whenever input is in
+     * sensitive bypass (password, OTP, PIN, card, manual shield, unknown
+     * editor), so the keys typed there do not appear in screen captures.
+     */
+    fun keyboardWindowShouldBeSecure(decision: PrivacyDecision): Boolean = decision.bypass
 
     private fun bypassDecision(pkg: String, reason: BypassReason) = PrivacyDecision(
         bypass = true,

@@ -183,8 +183,14 @@ fun OsirisImeSettingsScreen(
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
 
-    val termuxStatus = remember { hostVerifier.inspectHost("com.termux") }
-    val bridgeStatus = remember { hostVerifier.inspectHost("com.osiris.edge.bridge") }
+    val termuxStatus = remember(config.pinnedTermuxCertSha256) {
+        hostVerifier.operatorPinnedCertDigests =
+            setOfNotNull(SovereignHostVerifier.normalizeCertDigest(config.pinnedTermuxCertSha256))
+        hostVerifier.inspectHost("com.termux")
+    }
+    val bridgeStatus = remember(config.pinnedTermuxCertSha256) {
+        hostVerifier.inspectHost("com.osiris.edge.bridge")
+    }
 
     Scaffold(
         topBar = {
@@ -488,6 +494,12 @@ fun OsirisImeSettingsScreen(
                 HorizontalDivider(color = Color(0xFF1E293B))
 
                 HostAttestationRow(label = "Termux Host", snapshot = termuxStatus)
+                TermuxCertificatePinRow(
+                    snapshot = termuxStatus,
+                    pinnedDigest = SovereignHostVerifier.normalizeCertDigest(config.pinnedTermuxCertSha256),
+                    onPin = { digest -> scope.launch { repository.setPinnedTermuxCertSha256(digest) } },
+                    onClear = { scope.launch { repository.setPinnedTermuxCertSha256("") } }
+                )
                 HostAttestationRow(label = "OSIRIS Edge Bridge", snapshot = bridgeStatus)
             }
 
@@ -948,6 +960,52 @@ private fun HostAttestationRow(label: String, snapshot: HostVerificationSnapshot
             contentDescription = null,
             tint = if (snapshot.trustedSovereignHost) Color(0xFF10B981) else Color(0xFFF59E0B)
         )
+    }
+}
+
+/**
+ * Lets the operator pin the certificate their installed Termux is signed with
+ * (for example a self-built fork). The full digest is shown so it can be
+ * compared with `apksigner verify --print-certs` output before pinning.
+ */
+@Composable
+private fun TermuxCertificatePinRow(
+    snapshot: HostVerificationSnapshot,
+    pinnedDigest: String?,
+    onPin: (String) -> Unit,
+    onClear: () -> Unit
+) {
+    val installedDigest = SovereignHostVerifier.normalizeCertDigest(snapshot.certSha256Hex)
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Text(
+            text = when {
+                installedDigest == null -> "Termux is not installed."
+                pinnedDigest == installedDigest -> "Pinned: Termux is trusted only while it keeps this certificate."
+                pinnedDigest != null -> "A different certificate is pinned. Installed Termux is not trusted."
+                snapshot.trustedSovereignHost -> "Trusted by a built-in certificate."
+                else -> "Not trusted: this Termux certificate is unknown. Check it, then pin it."
+            },
+            fontSize = 12.sp,
+            color = Color(0xFF94A3B8)
+        )
+        if (installedDigest != null && !snapshot.trustedSovereignHost) {
+            Text(
+                text = installedDigest.chunked(16).joinToString(" "),
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+                color = Color(0xFFE2E8F0)
+            )
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (installedDigest != null && pinnedDigest != installedDigest) {
+                OutlinedButton(onClick = { onPin(installedDigest) }) {
+                    Text("Pin this certificate")
+                }
+            }
+            if (pinnedDigest != null) {
+                OutlinedButton(onClick = onClear) { Text("Clear pin") }
+            }
+        }
     }
 }
 
