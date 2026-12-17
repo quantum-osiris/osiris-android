@@ -78,6 +78,7 @@ import org.osiris.android.ime.ai.AospLexicon
 import org.osiris.android.ime.clipboard.EncryptedClipboardRepository
 import org.osiris.android.ime.clipboard.NexusClipboardDrawer
 import org.osiris.android.ime.context.KeyboardContextClassifier
+import org.osiris.android.ime.context.CompletionReadPolicy
 import org.osiris.android.ime.context.KeyboardContextKind
 import org.osiris.android.ime.hud.DualSubstrateHudController
 import org.osiris.android.ime.hud.DualSubstrateTerminalHudStrip
@@ -257,7 +258,26 @@ fun NexusKeyboardSurface(
     val lexicon = remember { AospLexicon.loadFromAssets(context) }
     var composingPrefix by remember { mutableStateOf("") }
     var prevWord by remember { mutableStateOf("") }
-    LaunchedEffect(Unit) {
+
+    var shiftState by remember { mutableStateOf(ShiftState.LOWER) }
+    var keyPage by remember { mutableStateOf(KeyPage.ALPHA) }
+    var lastShiftTapMs by remember { mutableStateOf(0L) }
+    var showToolDrawer by remember { mutableStateOf(true) }
+
+    // Completion reads are gated: no reads in sensitive-bypass fields
+    // (passwords, OTP, PIN), terminals, or while the completion bar is hidden.
+    // Restarts whenever the gate inputs change; cached words are cleared when closed.
+    val mayReadForCompletions = CompletionReadPolicy.mayReadTextBeforeCursor(
+        sensitiveBypass = privacyDecision.bypass,
+        contextKind = contextKind,
+        completionBarVisible = showToolDrawer
+    )
+    LaunchedEffect(mayReadForCompletions) {
+        if (!mayReadForCompletions) {
+            composingPrefix = ""
+            prevWord = ""
+            return@LaunchedEffect
+        }
         while (isActive) {
             val before = inputConnectionProvider()
                 ?.getTextBeforeCursor(64, 0)?.toString().orEmpty()
@@ -266,11 +286,6 @@ fun NexusKeyboardSurface(
             delay(250L)
         }
     }
-
-    var shiftState by remember { mutableStateOf(ShiftState.LOWER) }
-    var keyPage by remember { mutableStateOf(KeyPage.ALPHA) }
-    var lastShiftTapMs by remember { mutableStateOf(0L) }
-    var showToolDrawer by remember { mutableStateOf(true) }
     var showClipboardDrawer by remember { mutableStateOf(false) }
 
     LaunchedEffect(privacyDecision.bypass) {

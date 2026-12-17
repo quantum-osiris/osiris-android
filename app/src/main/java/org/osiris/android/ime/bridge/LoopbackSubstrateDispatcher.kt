@@ -40,8 +40,22 @@ enum class GapDisposition {
 data class SubstrateHealthSnapshot(
     val alphaBridge8080Ready: Boolean = false,
     val alphaHud8765Listening: Boolean = false,
-    val betaWorker8790Reachable: Boolean = false
+    val betaWorker8790Reachable: Boolean = false,
+    // Short operator-facing reason when a port is down ("" when up or unknown).
+    val alphaHud8765Reason: String = "",
+    val betaWorker8790Reason: String = ""
 )
+
+/** Maps a failed loopback TCP connect to a short operator-facing reason. */
+object LoopbackProbeReason {
+    fun of(error: Throwable?): String = when (error) {
+        null -> ""
+        is java.net.ConnectException -> "not listening"
+        is java.net.SocketTimeoutException -> "timed out"
+        is SecurityException -> "blocked by permission"
+        else -> "unreachable"
+    }
+}
 
 data class AdvanceStepResult(
     val iteration: Int,
@@ -144,12 +158,14 @@ class LoopbackSubstrateDispatcher(
 
     suspend fun probeHealth(): SubstrateHealthSnapshot = withContext(Dispatchers.IO) {
         val bridgeReady = checkHttp200("http://$LOOPBACK_HOST:$PORT_EDGE_BRIDGE/readyz")
-        val hudUp = checkTcpLoopback(PORT_IME_HUD_LOCAL)
-        val betaUp = checkTcpLoopback(PORT_NODE_BETA_WORKER)
+        val hudError = probeTcpLoopback(PORT_IME_HUD_LOCAL)
+        val betaError = probeTcpLoopback(PORT_NODE_BETA_WORKER)
         SubstrateHealthSnapshot(
             alphaBridge8080Ready = bridgeReady,
-            alphaHud8765Listening = hudUp,
-            betaWorker8790Reachable = betaUp
+            alphaHud8765Listening = hudError == null,
+            betaWorker8790Reachable = betaError == null,
+            alphaHud8765Reason = LoopbackProbeReason.of(hudError),
+            betaWorker8790Reason = LoopbackProbeReason.of(betaError)
         )
     }
 
@@ -420,12 +436,13 @@ class LoopbackSubstrateDispatcher(
         false
     }
 
-    private fun checkTcpLoopback(port: Int): Boolean = try {
+    /** Returns null when something accepts on [port], else the connect error. */
+    private fun probeTcpLoopback(port: Int): Throwable? = try {
         Socket().use { s ->
             s.connect(InetSocketAddress(InetAddress.getByName(LOOPBACK_HOST), port), 450)
-            true
+            null
         }
-    } catch (_: Exception) {
-        false
+    } catch (e: Exception) {
+        e
     }
 }

@@ -61,5 +61,8 @@ data class HorusTaskSnapshot(
     val executionId: String? = null,
     val draft: String = "",
     val detail: String = "",
-    val receiptSha256: String? = null
+    val receiptSha256: String? = null,
+    // Authorization binding: the app and editor session the draft was taken from.
+    val sourcePackage: String = "",
+    val sessionId: Long = 0L
 )
