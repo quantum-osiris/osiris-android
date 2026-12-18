@@ -192,6 +192,8 @@ data class ImeConfig(
     val allowTermuxNoPersonalizedFlag: Boolean = true,
     val showTerminalHudInTermux: Boolean = true,
     val forceManualBypassMask: Boolean = false,
+    /** SHA-256 of the Termux signing certificate the operator pinned in settings ("" = none). */
+    val pinnedTermuxCertSha256: String = "",
     val activeCloudProvider: CloudProvider = CloudProvider.GEMINI,
     val aiBackendMode: AiBackendMode = AiBackendMode.LITERT_LM_ON_DEVICE,
     val allowLocalLoopbackFallback: Boolean = true
@@ -242,6 +244,7 @@ object ImeConfigCodec {
         const val ALLOW_TERMUX_NO_PERSONALIZED = "allow_termux_no_personalized"
         const val SHOW_TERMINAL_HUD = "show_terminal_hud_in_termux"
         const val FORCE_MANUAL_BYPASS = "force_manual_bypass_mask"
+        const val PINNED_TERMUX_CERT = "pinned_termux_cert_sha256"
         const val ACTIVE_CLOUD_PROVIDER = "active_cloud_provider"
         const val AI_BACKEND_MODE = "ai_backend_mode"
         const val ALLOW_LOCAL_LOOPBACK_FALLBACK = "allow_local_loopback_fallback"
@@ -281,6 +284,7 @@ object ImeConfigCodec {
             allowTermuxNoPersonalizedFlag = bool(Keys.ALLOW_TERMUX_NO_PERSONALIZED, true),
             showTerminalHudInTermux = bool(Keys.SHOW_TERMINAL_HUD, true),
             forceManualBypassMask = bool(Keys.FORCE_MANUAL_BYPASS, false),
+            pinnedTermuxCertSha256 = str(Keys.PINNED_TERMUX_CERT).orEmpty(),
             activeCloudProvider = CloudProvider.fromName(str(Keys.ACTIVE_CLOUD_PROVIDER)),
             aiBackendMode = AiBackendMode.fromName(str(Keys.AI_BACKEND_MODE)),
             allowLocalLoopbackFallback = bool(Keys.ALLOW_LOCAL_LOOPBACK_FALLBACK, true)
@@ -309,6 +313,7 @@ object ImeConfigCodec {
         put(Keys.ALLOW_TERMUX_NO_PERSONALIZED, config.allowTermuxNoPersonalizedFlag)
         put(Keys.SHOW_TERMINAL_HUD, config.showTerminalHudInTermux)
         put(Keys.FORCE_MANUAL_BYPASS, config.forceManualBypassMask)
+        put(Keys.PINNED_TERMUX_CERT, config.pinnedTermuxCertSha256)
         put(Keys.ACTIVE_CLOUD_PROVIDER, config.activeCloudProvider.name)
         put(Keys.AI_BACKEND_MODE, config.aiBackendMode.name)
         put(Keys.ALLOW_LOCAL_LOOPBACK_FALLBACK, config.allowLocalLoopbackFallback)
@@ -432,6 +437,10 @@ class ImePreferencesRepository(context: Context) {
 
     fun setForceManualBypassMask(enabled: Boolean) =
         write { putBoolean(ImeConfigCodec.Keys.FORCE_MANUAL_BYPASS, enabled) }
+
+    /** Stores a pinned Termux certificate digest; pass "" to clear the pin. */
+    fun setPinnedTermuxCertSha256(hex: String) =
+        write { putString(ImeConfigCodec.Keys.PINNED_TERMUX_CERT, hex.lowercase()) }
 
     fun setActiveCloudProvider(provider: CloudProvider) =
         write { putString(ImeConfigCodec.Keys.ACTIVE_CLOUD_PROVIDER, provider.name) }

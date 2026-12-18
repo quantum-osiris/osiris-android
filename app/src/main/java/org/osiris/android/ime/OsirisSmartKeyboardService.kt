@@ -12,6 +12,7 @@ import android.os.Vibrator
 import android.os.VibratorManager
 import android.view.KeyEvent
 import android.view.View
+import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.ExtractedTextRequest
 import android.view.inputmethod.InputMethodManager
@@ -198,6 +199,8 @@ class OsirisSmartKeyboardService :
         serviceScope.launch {
             prefsRepository.configFlow.collect { cfg ->
                 latestConfigFlow.value = cfg
+                hostVerifier.operatorPinnedCertDigests =
+                    setOfNotNull(SovereignHostVerifier.normalizeCertDigest(cfg.pinnedTermuxCertSha256))
                 reEvaluatePrivacy(currentEditorInfo, cfg)
             }
         }
@@ -320,7 +323,9 @@ class OsirisSmartKeyboardService :
     }
 
     private fun reEvaluatePrivacy(editorInfo: EditorInfo?, cfg: ImeConfig) {
-        val windowFlags = window?.window?.attributes?.flags ?: 0
+        // An IME cannot read the host app's window flags: window?.window is the
+        // keyboard's own window, so its FLAG_SECURE says nothing about the app.
+        // Host FLAG_SECURE is therefore not an input here (hostWindowFlags = 0).
         val decision = PrivacyInputFilter.evaluateEditorInfo(
             editorInfo = editorInfo,
             hostVerifier = hostVerifier,
@@ -329,12 +334,28 @@ class OsirisSmartKeyboardService :
                 allowTermuxNoPersonalizedFlag = cfg.allowTermuxNoPersonalizedFlag,
                 forceManualBypassMask = cfg.forceManualBypassMask
             ),
-            hostWindowFlags = windowFlags
+            hostWindowFlags = 0
         )
         privacyDecisionFlow.value = decision
+        applyKeyboardWindowSecurity(decision)
         clipboardRepository.onFieldTransitionOrLockout(enteringSensitiveBypass = decision.bypass)
         if (decision.bypass) {
             hudController.clearEphemeralBuffers()
+        }
+    }
+
+    /**
+     * While a sensitive field is focused, mark the keyboard's own window
+     * FLAG_SECURE so screenshots, screen recording and casting show it blank
+     * and key presses cannot be read from captured frames. Cleared again for
+     * ordinary fields.
+     */
+    private fun applyKeyboardWindowSecurity(decision: PrivacyDecision) {
+        val win = window?.window ?: return
+        if (PrivacyInputFilter.keyboardWindowShouldBeSecure(decision)) {
+            win.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        } else {
+            win.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
         }
     }
 

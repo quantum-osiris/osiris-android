@@ -75,6 +75,15 @@ class HorusTaskController(
         const val PREVIEW_CHARS = 40
 
         const val DETAIL_EMPTY_DRAFT = "Select or type the task text first."
+        const val DETAIL_TERMINAL_ONLY = "Tasks start only from a verified terminal app."
+
+        /**
+         * Tasks are offered only in a terminal app whose signing certificate is
+         * verified (pinned), never in mail, chat or a look-alike "com.termux".
+         */
+        fun taskSurfaceAllowed(terminalContext: Boolean, surfaceTrust: SurfaceTrust): Boolean =
+            terminalContext && (surfaceTrust == SurfaceTrust.SOVEREIGN_LOCAL ||
+                surfaceTrust == SurfaceTrust.SOVEREIGN_LOCAL_TERMINAL)
         const val DETAIL_SOURCE_CHANGED =
             "Discarded: the draft came from another app or field. Start the task again."
         const val DETAIL_CANCELLED_BEFORE_SUBMIT = "Cancelled before anything was sent."
@@ -127,8 +136,19 @@ class HorusTaskController(
      * Draft entered → awaiting explicit authorization. Never auto-queues.
      * A blank draft stays in DRAFT with a hint instead.
      */
-    fun beginTask(draft: String, sourcePackage: String = "", sessionId: Long = 0L) {
+    fun beginTask(
+        draft: String,
+        sourcePackage: String = "",
+        sessionId: Long = 0L,
+        fromTerminal: Boolean = true
+    ) {
         job?.cancel()
+        if (!fromTerminal) {
+            // Tasks run on β:8790 /v1/cli/execute; text from mail, chat or
+            // documents must never become a task draft.
+            _task.value = HorusTaskSnapshot(detail = DETAIL_TERMINAL_ONLY)
+            return
+        }
         val clean = draft.trim()
         if (clean.isEmpty()) {
             _task.value = HorusTaskSnapshot(detail = DETAIL_EMPTY_DRAFT)
@@ -151,11 +171,16 @@ class HorusTaskController(
     fun authorizeAndSubmit(
         surfaceTrust: SurfaceTrust,
         targetPackage: String,
-        currentSessionId: Long = _task.value.sessionId
+        currentSessionId: Long = _task.value.sessionId,
+        fromTerminal: Boolean = true
     ) {
         val cur = _task.value
         check(cur.state == HorusTaskState.AWAITING_AUTHORIZATION) {
             "HORUS task must be AWAITING_AUTHORIZATION to submit (was ${cur.state})"
+        }
+        if (!fromTerminal) {
+            move(HorusTaskState.CANCELLED, detail = DETAIL_TERMINAL_ONLY)
+            return
         }
         if (cur.sourcePackage != targetPackage || cur.sessionId != currentSessionId) {
             move(HorusTaskState.CANCELLED, detail = DETAIL_SOURCE_CHANGED)
