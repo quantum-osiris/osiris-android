@@ -39,7 +39,7 @@ from osiris_governance.canonical import canonical_sha256, canonicalize_json, str
 
 SYNC_ROOT = Path(os.environ.get("OSIRIS_SYNC_ROOT", str(Path.home() / "OSIRIS")))
 ADB_EXE = os.environ.get("OSIRIS_ADB_BIN") or shutil.which("adb.exe") or shutil.which("adb") or "adb"
-IME_COMPONENT_ID = "org.osiris.android/.keyboard.ime.OsirisSmartKeyboardService"
+IME_COMPONENT_ID = "org.osiris.android/.ime.OsirisSmartKeyboardService"
 
 
 def load_existing_ledger(lines: list[str]) -> SyncLedger:

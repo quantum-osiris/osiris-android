@@ -11,6 +11,19 @@ import sys
 from pathlib import Path
 
 
+def resolve_java_home(environ: dict[str, str], home: Path) -> Path | None:
+    """The first JDK that has `bin/java`: $JAVA_HOME, ~/.jdks/temurin-17, the distro's OpenJDK 17."""
+    candidates = [
+        Path(environ["JAVA_HOME"]) if environ.get("JAVA_HOME") else None,
+        home / ".jdks" / "temurin-17",
+        Path("/usr/lib/jvm/java-17-openjdk-amd64"),
+    ]
+    for candidate in candidates:
+        if candidate is not None and (candidate / "bin" / "java").is_file():
+            return candidate
+    return None
+
+
 def main() -> int:
     arch = platform.machine().lower()
     is_alpha = arch in ("aarch64", "arm64") or "com.termux" in os.environ.get("PREFIX", "")
@@ -23,9 +36,16 @@ def main() -> int:
     env = os.environ.copy()
     env["PYTHONUNBUFFERED"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
-    env["JAVA_HOME"] = str(home / ".local" / "jdk-21")
+    java_home = resolve_java_home(env, home)
+    if java_home is None:
+        print(f"[Node {node_name}] No JDK found: set JAVA_HOME, or install one at ~/.jdks/temurin-17 "
+              "or /usr/lib/jvm/java-17-openjdk-amd64. Nothing was run.")
+        return 2
+    if env.get("JAVA_HOME") and Path(env["JAVA_HOME"]) != java_home:
+        print(f"[Node {node_name}] JAVA_HOME={env['JAVA_HOME']} has no bin/java; using {java_home}.")
+    env["JAVA_HOME"] = str(java_home)
     env["ANDROID_HOME"] = str(home / "Android" / "Sdk")
-    env["PATH"] = f"{home / '.local' / 'bin'}:{home / '.local' / 'jdk-21' / 'bin'}:{env.get('PATH', '')}"
+    env["PATH"] = f"{home / '.local' / 'bin'}:{java_home / 'bin'}:{env.get('PATH', '')}"
 
     gradle_cmd = [str(repo_root / "gradlew"), "test", "assembleDebug", "--no-daemon"]
     try:
