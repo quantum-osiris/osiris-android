@@ -45,10 +45,10 @@ osiris-adb install -r app/build/outputs/apk/debug/app-debug.apk
 osiris-adb install -r app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
 
 # 2. Enable OSIRIS NEXUS IME in Android InputMethodManager (keeps user's active IME until selected)
-osiris-adb shell ime enable org.osiris.android/.keyboard.ime.OsirisSmartKeyboardService
+osiris-adb shell ime enable org.osiris.android/.ime.OsirisSmartKeyboardService
 
 # Optional: Set OSIRIS NEXUS IME as the active input method on Node Alpha
-# osiris-adb shell ime set org.osiris.android/.keyboard.ime.OsirisSmartKeyboardService
+# osiris-adb shell ime set org.osiris.android/.ime.OsirisSmartKeyboardService
 
 # 3. Execute on-device AndroidJUnit4 acceptance tests on physical Galaxy Z Fold8 hardware
 osiris-adb shell am instrument -w -r \
