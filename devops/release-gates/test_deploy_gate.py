@@ -22,7 +22,7 @@ spec.loader.exec_module(gate)
 
 CERT_DEBUG_BETA = "a" * 64
 CERT_DEBUG_OLD = "c" * 64
-EP = "RFGLA2L296N"
+EP = "TESTSERIAL0001"
 
 
 class RecordingAdb:
@@ -141,3 +141,29 @@ def test_real_runner_enforces_policy_before_spawning(monkeypatch) -> None:
     monkeypatch.setattr(gate.subprocess, "run", boom)
     with pytest.raises(gate.ForbiddenAdbOperation):
         gate.run_adb(["-s", EP, "uninstall", "org.osiris.android"])
+
+
+# --- which device the gate pins to ------------------------------------------------------------
+
+def _seen(serial: str, model: str = gate.NODE_ALPHA_MODEL, state: str = "device", endpoint: str = ""):
+    return gate.ObservedAdbTransport(endpoint or serial, state, serial, model)
+
+
+def test_pinned_serial_wins_over_what_is_connected() -> None:
+    assert gate.expected_alpha_serial([_seen("PHONE0002")], {"OSIRIS_USB_SERIAL": EP}) == EP
+
+
+def test_unpinned_takes_the_one_alpha_however_it_is_connected() -> None:
+    observed = [
+        _seen(EP),
+        _seen(EP, endpoint="adb-x._adb-tls-connect._tcp"),
+        _seen("PHONE0002", model="SM-OTHER"),
+        _seen("PHONE0003", state="offline"),
+    ]
+    assert gate.expected_alpha_serial(observed, {}) == EP
+
+
+@pytest.mark.parametrize("serials", [[], ["PHONE0001", "PHONE0002"]])
+def test_unpinned_fails_closed_unless_exactly_one_alpha(serials) -> None:
+    with pytest.raises(gate.SyncIdentityMismatchError):
+        gate.expected_alpha_serial([_seen(s) for s in serials], {})

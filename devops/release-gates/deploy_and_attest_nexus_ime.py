@@ -32,6 +32,7 @@ from osiris_governance.alpha_beta_sync import (  # noqa: E402
     SyncOperation,
     TransportKind,
     resolve_node_alpha_transport,
+    SyncIdentityMismatchError,
     verify_sync_ledger,
 )
 from osiris_governance.canonical import canonical_sha256, canonicalize_json, strict_parse_json  # noqa: E402
@@ -40,6 +41,7 @@ from osiris_governance.canonical import canonical_sha256, canonicalize_json, str
 SYNC_ROOT = Path(os.environ.get("OSIRIS_SYNC_ROOT", str(Path.home() / "OSIRIS")))
 ADB_EXE = os.environ.get("OSIRIS_ADB_BIN") or shutil.which("adb.exe") or shutil.which("adb") or "adb"
 IME_COMPONENT_ID = "org.osiris.android/.ime.OsirisSmartKeyboardService"
+NODE_ALPHA_MODEL = "SM-F971U1"
 
 
 def load_existing_ledger(lines: list[str]) -> SyncLedger:
@@ -305,6 +307,27 @@ def install_in_place(endpoint: str, package: str, local_apk: Path, device_visibl
     return decision
 
 
+def expected_alpha_serial(observed: list[ObservedAdbTransport], environ: dict[str, str]) -> str:
+    """The hardware serial the gate pins to; no device serial is stored in the repo.
+
+    OSIRIS_USB_SERIAL (the variable osiris-adb reads) wins when set. Otherwise it is the one
+    connected NODE_ALPHA_MODEL, and the gate stops when there is none or more than one.
+    """
+    pinned = environ.get("OSIRIS_USB_SERIAL", "").strip()
+    if pinned:
+        return pinned
+    found = sorted({
+        item.hardware_serial for item in observed
+        if item.adb_state == "device" and item.hardware_model == NODE_ALPHA_MODEL and item.hardware_serial
+    })
+    if len(found) != 1:
+        raise SyncIdentityMismatchError(
+            f"Expected exactly one connected {NODE_ALPHA_MODEL}, found {len(found)}. Set OSIRIS_USB_SERIAL to pin one.",
+            code="DEVICE_IDENTITY_MISMATCH",
+        )
+    return found[0]
+
+
 def main() -> int:
     now = datetime.now(timezone.utc)
     ts_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -389,7 +412,8 @@ def main() -> int:
             mod = run_adb(["-s", ep, "shell", "getprop", "ro.product.model"]).stdout.strip()
             observed.append(ObservedAdbTransport(ep, "device", ser, mod))
 
-    resolution = resolve_node_alpha_transport(observed, expected_serial="RFGLA2L296N", expected_model="SM-F971U1")
+    serial = expected_alpha_serial(observed, os.environ)
+    resolution = resolve_node_alpha_transport(observed, expected_serial=serial, expected_model=NODE_ALPHA_MODEL)
     tx.select_alpha_transport(resolution)
     ep = resolution.selected_endpoint
 
