@@ -9,7 +9,13 @@ import android.widget.LinearLayout
 
 /**
  * Minimal host activity for IME end-to-end instrumentation: one ordinary text
- * field (id 1) and one password field (id 2). Declared in androidTest manifest.
+ * field (id 1) and one password field (id 2).
+ *
+ * Lives in the debug source set, not androidTest: instrumentation runs inside the
+ * app's process (org.osiris.android), and an activity declared in the test APK
+ * resolves to the test package's process, so ActivityScenario cannot start it
+ * ("Intent in process org.osiris.android resolved to different process
+ * org.osiris.android.test"). Debug builds only; release builds do not contain it.
  */
 class TestInputActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {

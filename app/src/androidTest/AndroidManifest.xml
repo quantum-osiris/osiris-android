@@ -4,11 +4,6 @@
          127.0.0.1:8790 SYS-021 worker through the adb reverse tunnel. -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-
-    <application>
-        <activity
-            android:name="org.osiris.android.ime.TestInputActivity"
-            android:exported="false"
-            android:windowSoftInputMode="stateVisible|adjustResize" />
-    </application>
+    <!-- TestInputActivity is declared in app/src/debug/AndroidManifest.xml: it must run
+         in the app's process, where the instrumentation runs. -->
 </manifest>

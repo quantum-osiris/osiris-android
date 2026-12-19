@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Debug builds only: the host activity for the IME end-to-end device tests.
+     It must belong to the app under test, because instrumentation runs in the
+     app's own process. Not exported, so no other app can start it. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <activity
+            android:name="org.osiris.android.ime.TestInputActivity"
+            android:exported="false"
+            android:windowSoftInputMode="stateVisible|adjustResize" />
+    </application>
+</manifest>
