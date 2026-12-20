@@ -15,6 +15,7 @@ import android.view.View
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.ExtractedTextRequest
+import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -43,6 +44,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import org.osiris.android.ime.ai.LiteRtAutoEnhanceEngine
 import org.osiris.android.ime.bridge.LoopbackSubstrateDispatcher
+import org.osiris.android.ime.bridge.signedBetaPoster
 import org.osiris.android.ime.clipboard.EncryptedClipboardRepository
 import org.osiris.android.ime.clipboard.osirisClipboardDataStore
 import org.osiris.android.ime.cloud.CloudFrontierClient
@@ -51,9 +53,6 @@ import org.osiris.android.ime.governance.SovereignEd25519Vault
 import org.osiris.android.ime.governance.Sys021ReceiptLedger
 import org.osiris.android.ime.hud.DualSubstrateHudController
 import org.osiris.android.app.broker.BrokerAiRuntime
-import org.osiris.android.execution.BetaClientRequestSigner
-import org.osiris.android.execution.BrokerEd25519Crypto
-import org.osiris.android.execution.SignedBetaLoopbackPoster
 import org.osiris.android.ime.prefs.ImeConfig
 import org.osiris.android.ime.prefs.ImeLayoutMode
 import org.osiris.android.ime.prefs.ImePreferencesRepository
@@ -65,7 +64,14 @@ import org.osiris.android.ime.privacy.SovereignHostVerifier
 import org.osiris.android.ime.privacy.SurfaceTrust
 import org.osiris.android.ime.settings.OsirisImeSettingsActivity
 import org.osiris.android.ime.ui.KeyboardActionListener
+import org.osiris.android.ime.governance.Sys021TextSanitizer
+import org.osiris.android.ime.typing.SpellFixer
+import org.osiris.android.ime.typing.TypingRules
+import org.osiris.android.ime.ui.AutoShift
 import org.osiris.android.ime.ui.NexusKeyboardSurface
+import org.osiris.android.ime.voice.VoiceInput
+import android.Manifest
+import android.content.pm.PackageManager
 import kotlin.math.abs
 
 /**
@@ -131,6 +137,18 @@ class OsirisSmartKeyboardService :
     private var swipeDeleteAnchorEnd: Int = -1
     private var currentEditorInfo: EditorInfo? = null
 
+    private lateinit var spellFixer: SpellFixer
+    private lateinit var voiceInput: VoiceInput
+    private val autoShiftFlow = MutableStateFlow(AutoShift())
+    private val fieldChangeFlow = MutableStateFlow(0)
+
+    /** The autocorrection just made, which the next backspace undoes. */
+    private data class Correction(val original: String, val applied: String)
+    private var lastCorrection: Correction? = null
+
+    /** Words the operator restored after a correction; not corrected again. Memory only. */
+    private val rejectedWords = mutableSetOf<String>()
+
     private val screenOffReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == Intent.ACTION_SCREEN_OFF) {
@@ -155,19 +173,8 @@ class OsirisSmartKeyboardService :
         receiptLedger = Sys021ReceiptLedger(applicationContext, ed25519Vault)
         // Phase-4: the LiteRT-LM engine lives inside the broker process, not the IME view tree
         liteRtEngine = BrokerAiRuntime.getOrCreate(applicationContext)
-        // ACT-03: β:8790 worker requires SEC-010 signed client auth; reuse the
-        // broker's pinned Ed25519 client key via the qualified :execution poster.
-        val brokerStorageCtx = applicationContext.createDeviceProtectedStorageContext()
-            ?: applicationContext
-        loopbackDispatcher = LoopbackSubstrateDispatcher(
-            betaPoster = SignedBetaLoopbackPoster(
-                BetaClientRequestSigner(
-                    BrokerEd25519Crypto.loadOrCreate(
-                        java.io.File(brokerStorageCtx.filesDir, "keys/osiris_broker_client_ed25519.key")
-                    )
-                )
-            )
-        )
+        // ACT-03: β:8790 worker requires SEC-010 signed client auth.
+        loopbackDispatcher = LoopbackSubstrateDispatcher(betaPoster = signedBetaPoster(applicationContext))
         apiKeyVault = SovereignApiKeyVault(applicationContext)
         cloudClient = CloudFrontierClient(apiKeyVault)
         hudController = DualSubstrateHudController(
@@ -186,6 +193,9 @@ class OsirisSmartKeyboardService :
             dataStore = applicationContext.osirisClipboardDataStore,
             scope = serviceScope
         )
+
+        spellFixer = SpellFixer(this)
+        voiceInput = VoiceInput(this) { commitDictation(it) }
 
         ContextCompat.registerReceiver(
             this,
@@ -237,7 +247,10 @@ class OsirisSmartKeyboardService :
                     hudController = hudController,
                     clipboardRepository = clipboardRepository,
                     listener = this@OsirisSmartKeyboardService,
-                    inputConnectionProvider = { currentInputConnection }
+                    inputConnectionProvider = { currentInputConnection },
+                    autoShiftFlow = autoShiftFlow,
+                    voiceState = voiceInput.state,
+                    fieldChangeFlow = fieldChangeFlow
                 )
             }
         }
@@ -261,15 +274,35 @@ class OsirisSmartKeyboardService :
         }
         currentEditorInfo = editorInfo
         swipeDeleteAnchorEnd = -1
+        lastCorrection = null
+        voiceInput.cancel()
         reEvaluatePrivacy(editorInfo, latestConfigFlow.value)
+        refreshAutoShift()
 
         if (!privacyDecisionFlow.value.bypass) {
             hudController.refreshLoopbackAndModelHealth()
         }
     }
 
+    override fun onUpdateSelection(
+        oldSelStart: Int, oldSelEnd: Int, newSelStart: Int, newSelEnd: Int,
+        candidatesStart: Int, candidatesEnd: Int
+    ) {
+        super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
+        refreshAutoShift()
+    }
+
+    override fun onWindowHidden() {
+        voiceInput.cancel()
+        super.onWindowHidden()
+    }
+
     override fun onFinishInput() {
+        fieldChangeFlow.value++
         swipeDeleteAnchorEnd = -1
+        lastCorrection = null
+        spellFixer.clear()
+        voiceInput.cancel()
         currentEditorInfo = null
         hudController.invalidateSession()
         clipboardRepository.onFieldTransitionOrLockout(
@@ -287,6 +320,8 @@ class OsirisSmartKeyboardService :
         clipboardRepository.purgeVolatileEphemeral(null)
         hudController.clearEphemeralBuffers()
         liteRtEngine.shutdown()
+        spellFixer.close()
+        voiceInput.destroy()
         ed25519Vault.zeroMemoryCache()
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
         store.clear()
@@ -359,12 +394,107 @@ class OsirisSmartKeyboardService :
         }
     }
 
+    /** Autocorrect, capitals and double-space apply only to ordinary text fields. */
+    private fun typingHelpAllowed(): Boolean {
+        val decision = privacyDecisionFlow.value
+        return !decision.bypass &&
+            decision.surfaceTrust != SurfaceTrust.SOVEREIGN_LOCAL_TERMINAL &&
+            decision.targetPackage != "com.termux" &&
+            TypingRules.fieldAllowsCorrection(currentEditorInfo?.inputType ?: 0)
+    }
+
     override fun onCommitText(text: String) {
-        currentInputConnection?.commitText(text, 1)
+        val ic = currentInputConnection ?: return
+        lastCorrection = null
+        if (!typingHelpAllowed()) {
+            ic.commitText(text, 1)
+        } else if (text in TypingRules.SEPARATORS) {
+            commitSeparator(ic, text)
+        } else {
+            ic.commitText(text, 1)
+            if (latestConfigFlow.value.autoCorrectEnabled && text.length == 1 && text[0].isLetter()) {
+                val word = TypingRules.finishedWord(ic.getTextBeforeCursor(48, 0)?.toString().orEmpty())
+                if (TypingRules.correctable(word)) spellFixer.consider(word)
+            }
+        }
+        refreshAutoShift()
+    }
+
+    private fun commitSeparator(ic: InputConnection, separator: String) {
+        val config = latestConfigFlow.value
+        val before = ic.getTextBeforeCursor(48, 0)?.toString().orEmpty()
+        if (separator == " " && config.doubleSpacePeriodEnabled && TypingRules.spaceBecomesPeriod(before)) {
+            ic.beginBatchEdit()
+            ic.deleteSurroundingText(1, 0)
+            ic.commitText(". ", 1)
+            ic.endBatchEdit()
+            return
+        }
+        val word = if (config.autoCorrectEnabled) TypingRules.finishedWord(before) else ""
+        val fixed = correctionFor(word, separator)
+        if (fixed == null) {
+            ic.commitText(separator, 1)
+            return
+        }
+        ic.beginBatchEdit()
+        ic.deleteSurroundingText(word.length, 0)
+        ic.commitText(fixed + separator, 1)
+        ic.endBatchEdit()
+        lastCorrection = Correction(original = word + separator, applied = fixed + separator)
+    }
+
+    private fun correctionFor(word: String, separator: String): String? {
+        if (word.isEmpty() || word.lowercase() in rejectedWords) return null
+        TypingRules.tableFix(word, separator)?.let { return it }
+        val suggestion = spellFixer.suggestionFor(word) ?: return null
+        return if (TypingRules.closeEnough(word, suggestion)) {
+            TypingRules.matchCase(word, suggestion)
+        } else {
+            null
+        }
+    }
+
+    /** Backspace right after a correction puts back what was typed. */
+    private fun undoCorrection(ic: InputConnection): Boolean {
+        val correction = lastCorrection ?: return false
+        lastCorrection = null
+        val before = ic.getTextBeforeCursor(correction.applied.length, 0)?.toString()
+        if (before != correction.applied) return false
+        ic.beginBatchEdit()
+        ic.deleteSurroundingText(correction.applied.length, 0)
+        ic.commitText(correction.original, 1)
+        ic.endBatchEdit()
+        rejectedWords += correction.original.dropLast(1).lowercase()
+        return true
+    }
+
+    private fun refreshAutoShift() {
+        val info = currentEditorInfo
+        val on = latestConfigFlow.value.autoCapsEnabled && info != null && typingHelpAllowed() &&
+            (currentInputConnection?.getCursorCapsMode(info.inputType) ?: 0) != 0
+        autoShiftFlow.value = AutoShift(on, autoShiftFlow.value.tick + 1)
+    }
+
+    private fun commitDictation(spoken: String) {
+        val ic = currentInputConnection ?: return
+        val decision = privacyDecisionFlow.value
+        if (decision.bypass) return
+        lastCorrection = null
+        val terminal = decision.surfaceTrust == SurfaceTrust.SOVEREIGN_LOCAL_TERMINAL ||
+            decision.targetPackage == "com.termux"
+        val clean = Sys021TextSanitizer.sanitizeForCommit(spoken, terminal)
+        val before = ic.getTextBeforeCursor(1, 0)?.toString().orEmpty()
+        val text = if (before.isNotEmpty() && !before.last().isWhitespace()) " $clean" else clean
+        ic.commitText(text, 1)
+        refreshAutoShift()
     }
 
     override fun onBackspaceChar() {
         val ic = currentInputConnection ?: return
+        if (undoCorrection(ic)) {
+            refreshAutoShift()
+            return
+        }
         if (privacyDecisionFlow.value.surfaceTrust == SurfaceTrust.SOVEREIGN_LOCAL_TERMINAL) {
             sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
             return
@@ -373,12 +503,17 @@ class OsirisSmartKeyboardService :
         if (!selected.isNullOrEmpty()) {
             ic.commitText("", 1)
         } else {
-            ic.deleteSurroundingText(1, 0)
+            // Delete a whole emoji or accented pair, never half of one.
+            val before = ic.getTextBeforeCursor(2, 0)?.toString().orEmpty()
+            val pair = before.length == 2 && Character.isSurrogatePair(before[0], before[1])
+            ic.deleteSurroundingText(if (pair) 2 else 1, 0)
         }
+        refreshAutoShift()
     }
 
     override fun onSwipeDeleteWords(wordCount: Int, finalized: Boolean) {
         val ic = currentInputConnection ?: return
+        lastCorrection = null
         if (privacyDecisionFlow.value.surfaceTrust == SurfaceTrust.SOVEREIGN_LOCAL_TERMINAL) {
             if (finalized) {
                 repeat(wordCount.coerceAtMost(12)) {
@@ -426,6 +561,7 @@ class OsirisSmartKeyboardService :
 
     override fun onMoveCursor(deltaChars: Int, extendSelection: Boolean) {
         val ic = currentInputConnection ?: return
+        lastCorrection = null
         if (privacyDecisionFlow.value.surfaceTrust == SurfaceTrust.SOVEREIGN_LOCAL_TERMINAL) {
             val code = if (deltaChars < 0) KeyEvent.KEYCODE_DPAD_LEFT else KeyEvent.KEYCODE_DPAD_RIGHT
             repeat(abs(deltaChars).coerceAtMost(8)) { sendDownUpKeyEvents(code) }
@@ -447,6 +583,7 @@ class OsirisSmartKeyboardService :
 
     override fun onEnterAction() {
         val ic = currentInputConnection ?: return
+        lastCorrection = null
         val info = currentEditorInfo
         if (privacyDecisionFlow.value.surfaceTrust == SurfaceTrust.SOVEREIGN_LOCAL_TERMINAL) {
             sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER)
@@ -461,6 +598,43 @@ class OsirisSmartKeyboardService :
         } else {
             sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER)
         }
+    }
+
+    override fun onToggleVoice() {
+        if (voiceInput.listening) {
+            voiceInput.stop()
+            return
+        }
+        if (privacyDecisionFlow.value.bypass) return
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            startActivity(
+                Intent(this, OsirisImeSettingsActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    .putExtra(OsirisImeSettingsActivity.EXTRA_REQUEST_MICROPHONE, true)
+            )
+            return
+        }
+        voiceInput.start()
+    }
+
+    override fun onDismissVoiceMessage() = voiceInput.dismiss()
+
+    /** A tapped suggestion replaces the partial word and, in ordinary text, adds a space. */
+    override fun onPickSuggestion(prefix: String, word: String) {
+        val ic = currentInputConnection ?: return
+        lastCorrection = null
+        val cased = if (prefix.isNotEmpty()) {
+            TypingRules.matchCase(prefix, word)
+        } else if (autoShiftFlow.value.on) {
+            word.replaceFirstChar { it.uppercase() }
+        } else {
+            word
+        }
+        ic.beginBatchEdit()
+        if (prefix.isNotEmpty()) ic.deleteSurroundingText(prefix.length, 0)
+        ic.commitText(if (typingHelpAllowed()) "$cased " else cased, 1)
+        ic.endBatchEdit()
+        refreshAutoShift()
     }
 
     override fun onSwitchVoiceIme() {

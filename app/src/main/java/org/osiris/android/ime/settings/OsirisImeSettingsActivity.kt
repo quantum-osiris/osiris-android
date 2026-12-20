@@ -1,5 +1,7 @@
 package org.osiris.android.ime.settings
 
+import android.content.pm.PackageManager
+import android.Manifest
 import android.content.Context
 import android.os.Build
 import android.os.Bundle
@@ -105,6 +107,9 @@ class OsirisImeSettingsActivity : ComponentActivity() {
 
     private var importStatusMessage by mutableStateOf<String?>(null)
 
+    private val microphonePermission =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { finish() }
+
     private val importModelPicker =
         registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
             if (uri == null) return@registerForActivityResult
@@ -126,6 +131,12 @@ class OsirisImeSettingsActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // The keyboard can't ask for the microphone itself; it opens this screen to ask.
+        if (savedInstanceState == null && intent.getBooleanExtra(EXTRA_REQUEST_MICROPHONE, false) &&
+            checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
+        ) {
+            microphonePermission.launch(Manifest.permission.RECORD_AUDIO)
+        }
         enableEdgeToEdge()
         val repo = ImePreferencesRepository(applicationContext)
         val verifier = SovereignHostVerifier(applicationContext)
@@ -166,6 +177,10 @@ class OsirisImeSettingsActivity : ComponentActivity() {
     }
 
     private var runAiSmokeTestMessage by mutableStateOf<String?>(null)
+
+    companion object {
+        const val EXTRA_REQUEST_MICROPHONE = "org.osiris.android.ime.REQUEST_MICROPHONE"
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -348,6 +363,24 @@ fun OsirisImeSettingsScreen(
 
                 HorizontalDivider(color = Color(0xFF1E293B))
 
+                PreferenceSwitchRow(
+                    title = "Autocorrect",
+                    subtitle = "Fix clear typos as you type; backspace right after restores your word",
+                    checked = config.autoCorrectEnabled,
+                    onCheckedChange = { scope.launch { repository.setAutoCorrectEnabled(it) } }
+                )
+                PreferenceSwitchRow(
+                    title = "Auto-capitalize",
+                    subtitle = "Capital letter at the start of a sentence",
+                    checked = config.autoCapsEnabled,
+                    onCheckedChange = { scope.launch { repository.setAutoCapsEnabled(it) } }
+                )
+                PreferenceSwitchRow(
+                    title = "Double-space period",
+                    subtitle = "Two spaces after a word type “. ”",
+                    checked = config.doubleSpacePeriodEnabled,
+                    onCheckedChange = { scope.launch { repository.setDoubleSpacePeriodEnabled(it) } }
+                )
                 PreferenceSwitchRow(
                     title = "Dedicated Number Row (1–0)",
                     subtitle = "Top split row [1-5] | [6-0] matching Samsung Fold layout; letters keep the deduped long-press map",

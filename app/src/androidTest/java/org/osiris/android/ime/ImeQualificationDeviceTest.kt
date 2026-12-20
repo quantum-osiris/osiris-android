@@ -17,6 +17,7 @@ import org.osiris.android.app.broker.BrokerAiRuntime
 import org.osiris.android.ime.ai.AiBackendRouter
 import org.osiris.android.ime.ai.ActiveAccelerator
 import org.osiris.android.ime.bridge.LoopbackSubstrateDispatcher
+import org.osiris.android.ime.bridge.signedBetaPoster
 import org.osiris.android.ime.cloud.CloudFrontierClient
 import org.osiris.android.ime.cloud.CloudProvider
 import org.osiris.android.ime.cloud.SovereignApiKeyVault
@@ -152,7 +153,7 @@ class ImeQualificationDeviceTest {
     fun deviceBeta8790_realGovernedEnhance() = runBlocking {
         val vault = SovereignEd25519Vault(ctx)
         val ledger = Sys021ReceiptLedger(ctx, vault)
-        val dispatcher = LoopbackSubstrateDispatcher()
+        val dispatcher = LoopbackSubstrateDispatcher(betaPoster = signedBetaPoster(ctx))
         val receipt = ledger.mintReceipt(
             surfaceTrust = SurfaceTrust.SOVEREIGN_LOCAL,
             targetPackage = "org.osiris.android.test",
