@@ -15,6 +15,14 @@ enum class AiAction(val label: String, val preset: String, val instruction: Stri
     PROMPT(
         "As prompt", "grounded_sys024",
         "Turn it into a clear, specific instruction for a coding assistant."
+    ),
+    ADVANCE(
+        "Advance", "grounded_sys024",
+        "Iteratively advance and tighten this technical objective into an executable HORUS engineering specification with: Objective, Constraints, Scoped Targets, and Testable Acceptance Criteria."
+    ),
+    RESEARCH(
+        "Research", "grounded_sys024",
+        "Transform this content into a falsifiable scientific hypothesis and reproducible DNA-Lang / classical simulator experiment proposal with controls, metric, and disconfirming outcome."
     );
 
     val systemPrompt: String
