@@ -249,12 +249,13 @@ class LoopbackSubstrateDispatcher(
     suspend fun dispatchBeta8790Enhance(
         cleanPrompt: String,
         intentName: String,
-        receipt: Sys021EvidenceReceipt
+        receipt: Sys021EvidenceReceipt,
+        preset: String = "grounded_sys024",
+        instruction: String = ""
     ): String = withContext(Dispatchers.IO) {
         val text = Sys021TextSanitizer.sanitize(cleanPrompt).cleanText
         Sys025StaticFirewall.assertSafePayload(text)
-        val payload = Rfc8785Jcs.canonicalize(
-            mapOf(
+        val fields = mutableMapOf<String, Any>(
                 "schema" to "osiris.ndjson-worker-req.v1",
                 "mode" to "enhance",
                 "intent" to intentName,
@@ -267,10 +268,10 @@ class LoopbackSubstrateDispatcher(
                 "signer_pubkey_ed25519" to receipt.signerPubKeyHex,
                 "timestamp_ns" to receipt.timestampNs,
                 "monotonic_nonce" to receipt.monotonicNonce,
-                "preset" to "grounded_sys024"
-            )
+                "preset" to preset
         )
-        val proposed = postBeta8790Enhance(payload)
+        if (instruction.isNotBlank()) fields["instruction"] = instruction
+        val proposed = postBeta8790Enhance(Rfc8785Jcs.canonicalize(fields))
         Sys021TextSanitizer.sanitize(proposed).cleanText
     }
 

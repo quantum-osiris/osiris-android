@@ -8,6 +8,11 @@ import org.osiris.android.ime.prefs.SplitLayoutMode
  * the caller; each pane row totals exactly 5.0f). Pure Kotlin — no Android
  * imports — so the weight invariants are JVM unit-testable.
  */
+/** A key and the neighbouring spacer weight its touch area also covers. */
+data class KeySlot(val spec: KeySpec, val leading: Float = 0f, val trailing: Float = 0f) {
+    val touchWeight: Float get() = leading + spec.weight + trailing
+}
+
 enum class EffectiveLayout {
     UNIFIED,
     SPLIT
@@ -64,6 +69,26 @@ object KeyboardLayoutModel {
             SplitLayoutMode.AUTO_POSTURE ->
                 if (isWidePosture) EffectiveLayout.SPLIT else EffectiveLayout.UNIFIED
         }
+    }
+
+    /** Folds spacers into the adjacent keys, so no part of a row ignores a touch. */
+    fun keySlots(row: List<KeySpec>): List<KeySlot> {
+        val slots = mutableListOf<KeySlot>()
+        var leading = 0f
+        for (spec in row) {
+            if (spec.role == KeyRole.SPACER) {
+                val last = slots.lastOrNull()
+                if (last == null) {
+                    leading += spec.weight
+                } else {
+                    slots[slots.lastIndex] = last.copy(trailing = last.trailing + spec.weight)
+                }
+            } else {
+                slots += KeySlot(spec, leading = leading)
+                leading = 0f
+            }
+        }
+        return slots
     }
 
     private fun alphaKey(letter: String, weight: Float): KeySpec =

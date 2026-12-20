@@ -40,6 +40,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -242,6 +243,7 @@ fun NexusClipboardDrawer(
                         item = item,
                         palette = palette,
                         onTapInsert = { onInsertSnippet(item.text) },
+                        onInsertExtract = onInsertSnippet,
                         onPinToggle = {
                             scope.launch { repository.addOrPinSnippet(item.text) }
                         },
@@ -261,6 +263,7 @@ fun NexusClipboardDrawer(
                     item = pin,
                     palette = palette,
                     onTapInsert = { onInsertSnippet(pin.text) },
+                    onInsertExtract = onInsertSnippet,
                     onPinToggle = {
                         scope.launch { repository.unpinOrDeleteItem(pin) }
                     },
@@ -289,9 +292,12 @@ private fun ClipboardCard(
     item: ClipboardItem,
     palette: ImeThemePalette,
     onTapInsert: () -> Unit,
+    onInsertExtract: (String) -> Unit,
     onPinToggle: () -> Unit,
     onDelete: () -> Unit
 ) {
+    val kind = remember(item.text) { ClipKinds.kindOf(item.text) }
+    val extracts = remember(item.text) { ClipKinds.extracts(item.text) }
     Surface(
         color = if (item.pinned) palette.modifierKeyContainer else palette.alphaKeyContainer,
         border = BorderStroke(1.dp, palette.keyBorder),
@@ -307,44 +313,55 @@ private fun ClipboardCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = item.label ?: if (item.pinned) "PINNED" else "RAM",
+                    text = item.label ?: (kind.label + if (item.pinned) " • pinned" else ""),
                     color = if (item.pinned) Color(0xFF38BDF8) else palette.keyLabelSecondary,
-                    fontSize = 9.sp,
+                    fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
                 )
                 Row {
-                    Icon(
-                        imageVector = if (item.pinned) Icons.Filled.PushPin else Icons.Outlined.PushPin,
-                        contentDescription = if (item.pinned) "Unpin" else "Pin Encrypted",
-                        tint = if (item.pinned) Color(0xFF38BDF8) else palette.keyLabelSecondary,
-                        modifier = Modifier
-                            .size(15.dp)
-                            .clickable(onClick = onPinToggle)
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Icon(
-                        imageVector = Icons.Outlined.Delete,
-                        contentDescription = "Delete",
-                        tint = palette.keyLabelSecondary,
-                        modifier = Modifier
-                            .size(15.dp)
-                            .clickable(onClick = onDelete)
-                    )
+                    IconButton(onClick = onPinToggle, modifier = Modifier.size(34.dp)) {
+                        Icon(
+                            imageVector = if (item.pinned) Icons.Filled.PushPin else Icons.Outlined.PushPin,
+                            contentDescription = if (item.pinned) "Unpin" else "Pin Encrypted",
+                            tint = if (item.pinned) Color(0xFF38BDF8) else palette.keyLabelSecondary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    IconButton(onClick = onDelete, modifier = Modifier.size(34.dp)) {
+                        Icon(
+                            imageVector = Icons.Outlined.Delete,
+                            contentDescription = "Delete",
+                            tint = palette.keyLabelSecondary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
                 }
             }
-            Spacer(Modifier.height(3.dp))
             Text(
                 text = item.text,
                 color = palette.keyLabelPrimary,
-                fontFamily = FontFamily.Monospace,
-                fontSize = 11.sp,
-                lineHeight = 14.sp,
+                fontFamily = if (kind == ClipKind.CODE) FontFamily.Monospace else FontFamily.Default,
+                fontSize = 13.sp,
+                lineHeight = 17.sp,
                 maxLines = 3,
                 overflow = TextOverflow.Ellipsis
             )
+            extracts.forEach { part ->
+                Text(
+                    text = "↳ $part",
+                    color = Color(0xFF38BDF8),
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onInsertExtract(part) }
+                        .padding(vertical = 6.dp)
+                )
+            }
         }
     }
 }

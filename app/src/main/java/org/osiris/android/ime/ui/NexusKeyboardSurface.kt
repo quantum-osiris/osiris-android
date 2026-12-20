@@ -6,6 +6,8 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -14,11 +16,14 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
@@ -49,6 +54,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -61,9 +67,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.AwaitPointerEventScope
+import androidx.compose.ui.input.pointer.PointerInputChange
+import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -72,8 +83,9 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.isActive
-import kotlinx.coroutines.withTimeoutOrNull
 import org.osiris.android.ime.ai.AospLexicon
 import org.osiris.android.ime.clipboard.EncryptedClipboardRepository
 import org.osiris.android.ime.clipboard.NexusClipboardDrawer
@@ -88,6 +100,7 @@ import org.osiris.android.ime.prefs.ImeThemePalette
 import org.osiris.android.ime.prefs.resolveImeThemePalette
 import org.osiris.android.ime.privacy.PrivacyDecision
 import org.osiris.android.ime.privacy.SurfaceTrust
+import org.osiris.android.ime.voice.VoiceInput
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -122,6 +135,13 @@ data class KeySpec(
     val role: KeyRole = KeyRole.ALPHA
 )
 
+/** Sentence-start capital hint from the service; [tick] re-applies it after every action. */
+data class AutoShift(val on: Boolean = false, val tick: Int = 0)
+
+/** Space between keys; it belongs to the neighbouring key's touch area. */
+private val KEY_GAP_H = 2.dp
+private val KEY_GAP_V = 2.5.dp
+
 interface KeyboardActionListener {
     fun onCommitText(text: String)
     fun onBackspaceChar()
@@ -129,6 +149,9 @@ interface KeyboardActionListener {
     fun onCancelSwipeDelete()
     fun onMoveCursor(deltaChars: Int, extendSelection: Boolean)
     fun onEnterAction()
+    fun onPickSuggestion(prefix: String, word: String)
+    fun onToggleVoice()
+    fun onDismissVoiceMessage()
     fun onSwitchVoiceIme()
     fun onOpenImeSettings()
     fun onCycleActiveLayoutMode()
@@ -235,8 +258,19 @@ fun NexusKeyboardSurface(
     hudController: DualSubstrateHudController,
     clipboardRepository: EncryptedClipboardRepository,
     listener: KeyboardActionListener,
-    inputConnectionProvider: () -> InputConnection?
+    inputConnectionProvider: () -> InputConnection?,
+    autoShiftFlow: StateFlow<AutoShift> = remember { MutableStateFlow(AutoShift()) },
+    voiceState: StateFlow<VoiceInput.State> = remember { MutableStateFlow(VoiceInput.State.Idle) },
+    /** Counts finished text fields, so per-field UI can close itself. */
+    fieldChangeFlow: StateFlow<Int> = remember { MutableStateFlow(0) }
 ) {
+    val autoShift by autoShiftFlow.collectAsState()
+    val voice by voiceState.collectAsState()
+    val fieldChange by fieldChangeFlow.collectAsState()
+    var autoShifted by remember { mutableStateOf(false) }
+    var showAiPanel by remember { mutableStateOf(false) }
+    // The ✨ panel belongs to one field; its proposal is already discarded with the field.
+    LaunchedEffect(fieldChange) { showAiPanel = false }
     val palette = resolveImeThemePalette(config.themePreset)
     val activeMode = if (isUnfoldedWidePosture) {
         config.unfoldedLayoutMode
@@ -289,8 +323,20 @@ fun NexusKeyboardSurface(
     var showClipboardDrawer by remember { mutableStateOf(false) }
 
     LaunchedEffect(privacyDecision.bypass) {
-        if (privacyDecision.bypass && showClipboardDrawer) {
+        if (privacyDecision.bypass) {
             showClipboardDrawer = false
+            showAiPanel = false
+        }
+    }
+
+    // Capitalize the next letter at the start of a sentence; never fight a manual shift.
+    LaunchedEffect(autoShift) {
+        if (autoShift.on && shiftState == ShiftState.LOWER) {
+            shiftState = ShiftState.SHIFTED
+            autoShifted = true
+        } else if (!autoShift.on && autoShifted && shiftState == ShiftState.SHIFTED) {
+            shiftState = ShiftState.LOWER
+            autoShifted = false
         }
     }
 
@@ -310,6 +356,7 @@ fun NexusKeyboardSurface(
         when (spec.role) {
             KeyRole.SPACER -> Unit
             KeyRole.SHIFT -> {
+                autoShifted = false
                 listener.onHapticTick()
                 val now = System.currentTimeMillis()
                 shiftState = when {
@@ -411,6 +458,8 @@ fun NexusKeyboardSurface(
             manualShieldOn = config.forceManualBypassMask,
             hudExpanded = manualHudToggle,
             clipboardOpen = showClipboardDrawer,
+            aiPanelOpen = showAiPanel,
+            listening = voice is VoiceInput.State.Listening,
             onToggleToolDrawer = {
                 listener.onHapticTick()
                 showToolDrawer = !showToolDrawer
@@ -419,6 +468,7 @@ fun NexusKeyboardSurface(
                 if (!privacyDecision.bypass) {
                     listener.onHapticTick()
                     val opening = !showClipboardDrawer
+                    showAiPanel = false
                     showClipboardDrawer = opening
                     if (opening) {
                         clipboardRepository.captureCurrentSystemClipExplicit(privacyDecision)
@@ -433,15 +483,21 @@ fun NexusKeyboardSurface(
             onTriggerAutoEnhance = {
                 listener.onHapticTick(strong = true)
                 showClipboardDrawer = false
-                manualHudToggle = true
-                hudController.submitSelectedTextForProcessing(
-                    ic = inputConnectionProvider(),
-                    privacyDecision = privacyDecision,
-                    mode = "enhance"
-                )
+                if (contextKind == KeyboardContextKind.TERMINAL) {
+                    manualHudToggle = true
+                    hudController.submitSelectedTextForProcessing(
+                        ic = inputConnectionProvider(),
+                        privacyDecision = privacyDecision,
+                        mode = "enhance"
+                    )
+                } else if (!privacyDecision.bypass) {
+                    showAiPanel = !showAiPanel
+                    if (showAiPanel) manualHudToggle = false else hudController.discardProposal()
+                }
             },
             onToggleTerminalHud = {
                 listener.onHapticTick()
+                showAiPanel = false
                 manualHudToggle = !manualHudToggle
             },
             onToggleManualShield = {
@@ -454,11 +510,28 @@ fun NexusKeyboardSurface(
             },
             onSwitchVoice = {
                 listener.onHapticTick()
-                listener.onSwitchVoiceIme()
+                listener.onToggleVoice()
             }
         )
 
-        AnimatedVisibility(visible = showToolDrawer && !privacyDecision.bypass) {
+        VoiceStatusBar(
+            state = voice,
+            palette = palette,
+            onDone = { listener.onToggleVoice() },
+            onDismiss = { listener.onDismissVoiceMessage() }
+        )
+
+        if (showAiPanel && !privacyDecision.bypass) {
+            AiActionsPanel(
+                controller = hudController,
+                privacyDecision = privacyDecision,
+                palette = palette,
+                inputConnectionProvider = inputConnectionProvider,
+                onClose = { showAiPanel = false }
+            )
+        }
+
+        AnimatedVisibility(visible = showToolDrawer && !showAiPanel && !privacyDecision.bypass) {
             ContextRibbonStrip(
                 palette = palette,
                 contextKind = contextKind,
@@ -473,14 +546,7 @@ fun NexusKeyboardSurface(
                 },
                 onInsertCompletion = { prefix, word ->
                     listener.onHapticTick()
-                    val ic = inputConnectionProvider()
-                    ic?.beginBatchEdit()
-                    try {
-                        if (prefix.isNotEmpty()) ic?.deleteSurroundingText(prefix.length, 0)
-                        ic?.commitText(word, 1)
-                    } finally {
-                        ic?.endBatchEdit()
-                    }
+                    listener.onPickSuggestion(prefix, word)
                 }
             )
         }
@@ -589,6 +655,8 @@ private fun GboardQuickRibbonHeader(
     manualShieldOn: Boolean,
     hudExpanded: Boolean,
     clipboardOpen: Boolean,
+    aiPanelOpen: Boolean,
+    listening: Boolean,
     onToggleToolDrawer: () -> Unit,
     onToggleClipboardDrawer: () -> Unit,
     onCycleLayoutMode: () -> Unit,
@@ -601,7 +669,7 @@ private fun GboardQuickRibbonHeader(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(42.dp)
+            .height(46.dp)
             .background(palette.ribbonBackground)
             .padding(horizontal = 6.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -659,9 +727,12 @@ private fun GboardQuickRibbonHeader(
         Row(verticalAlignment = Alignment.CenterVertically) {
             RibbonIconBtn(
                 icon = Icons.Default.AutoAwesome,
-                contentDesc = "Auto Enhance",
-                tint = if (privacyDecision.bypass) palette.keyLabelSecondary.copy(alpha = 0.35f)
-                else Color(0xFF38BDF8),
+                contentDesc = "AI actions",
+                tint = when {
+                    privacyDecision.bypass -> palette.keyLabelSecondary.copy(alpha = 0.35f)
+                    aiPanelOpen -> Color(0xFF34D399)
+                    else -> Color(0xFF38BDF8)
+                },
                 enabled = !privacyDecision.bypass,
                 onClick = onTriggerAutoEnhance
             )
@@ -691,8 +762,8 @@ private fun GboardQuickRibbonHeader(
             )
             RibbonIconBtn(
                 icon = Icons.Default.Mic,
-                contentDesc = "Voice Input",
-                tint = palette.keyLabelPrimary,
+                contentDesc = if (listening) "Stop dictation" else "Voice typing",
+                tint = if (listening) Color(0xFFEF4444) else palette.keyLabelPrimary,
                 onClick = onSwitchVoice
             )
         }
@@ -710,13 +781,13 @@ private fun RibbonIconBtn(
     IconButton(
         onClick = onClick,
         enabled = enabled,
-        modifier = Modifier.size(36.dp)
+        modifier = Modifier.size(42.dp)
     ) {
         Icon(
             imageVector = icon,
             contentDescription = contentDesc,
             tint = tint,
-            modifier = Modifier.size(19.dp)
+            modifier = Modifier.size(21.dp)
         )
     }
 }
@@ -794,8 +865,8 @@ private fun RibbonChip(
             text = text,
             color = palette.keyLabelPrimary,
             fontFamily = if (mono) FontFamily.Monospace else FontFamily.Default,
-            fontSize = 11.sp,
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+            fontSize = if (mono) 12.sp else 15.sp,
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
         )
     }
 }
@@ -858,8 +929,7 @@ private fun SamsungSplitKeyMatrix(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 6.dp, vertical = 5.dp),
-        verticalArrangement = Arrangement.spacedBy(5.dp)
+            .padding(horizontal = 4.dp, vertical = 2.5.dp)
     ) {
         leftRows.forEachIndexed { index, lrow ->
             val isNumberRow = index == 0 && config.showNumberRow
@@ -922,16 +992,12 @@ private fun StandardStaggeredKeyMatrix(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 4.dp, vertical = 5.dp),
-        verticalArrangement = Arrangement.spacedBy(5.dp)
+            .padding(horizontal = 2.dp, vertical = 2.5.dp)
     ) {
         rows.forEachIndexed { index, row ->
             val isNumberRow = index == 0 && config.showNumberRow
             val h = if (isNumberRow) (rowHeight * 0.86f) else rowHeight
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
+            Row(modifier = Modifier.fillMaxWidth()) {
                 RenderKeyGroup(row, h, config, palette, shiftState, keyPage, onKeyTap, listener)
             }
         }
@@ -950,14 +1016,12 @@ private fun SplitRowContainer(
     ) {
         Row(
             modifier = Modifier.weight(1f),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
             verticalAlignment = Alignment.CenterVertically,
             content = leftContent
         )
         Spacer(modifier = Modifier.width(gutterWidth))
         Row(
             modifier = Modifier.weight(1f),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
             verticalAlignment = Alignment.CenterVertically,
             content = rightContent
         )
@@ -975,17 +1039,15 @@ private fun RowScope.RenderKeyGroup(
     onKeyTap: (KeySpec, Boolean) -> Unit,
     listener: KeyboardActionListener
 ) {
-    keys.forEach { spec ->
+    KeyboardLayoutModel.keySlots(keys).forEach { slot ->
+        val spec = slot.spec
+        val modifier = Modifier
+            .weight(slot.touchWeight)
+            .height(rowHeight + KEY_GAP_V * 2)
         when (spec.role) {
-            KeyRole.SPACER -> Spacer(Modifier.weight(spec.weight))
-            else -> {
-                val modifier = Modifier
-                    .weight(spec.weight)
-                    .height(rowHeight)
-                when (spec.role) {
-                    KeyRole.SPACER -> Unit
-                    KeyRole.SPACE -> SpacebarTrackpadKey(
-                spec = spec,
+            KeyRole.SPACER -> Unit
+            KeyRole.SPACE -> SpacebarTrackpadKey(
+                slot = slot,
                 modifier = modifier,
                 config = config,
                 palette = palette,
@@ -996,6 +1058,7 @@ private fun RowScope.RenderKeyGroup(
             )
 
             KeyRole.BACKSPACE -> BackspaceSwipeRepeatKey(
+                slot = slot,
                 modifier = modifier,
                 config = config,
                 palette = palette,
@@ -1011,7 +1074,7 @@ private fun RowScope.RenderKeyGroup(
             )
 
             else -> StandardTactileKey(
-                spec = spec,
+                slot = slot,
                 modifier = modifier,
                 config = config,
                 palette = palette,
@@ -1019,15 +1082,62 @@ private fun RowScope.RenderKeyGroup(
                 keyPage = keyPage,
                 onKeyTap = onKeyTap
             )
-                }
-            }
         }
+    }
+}
+
+/** The visible key, inset from its touch area by the gap and any folded-in spacer. */
+@Composable
+private fun KeyFace(
+    slot: KeySlot,
+    color: Color,
+    showBorder: Boolean,
+    borderColor: Color,
+    content: @Composable BoxScope.() -> Unit
+) {
+    val shape = RoundedCornerShape(7.dp)
+    Row(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = KEY_GAP_H, vertical = KEY_GAP_V)
+    ) {
+        if (slot.leading > 0f) Spacer(Modifier.weight(slot.leading))
+        Box(
+            modifier = Modifier
+                .weight(slot.spec.weight)
+                .fillMaxHeight()
+                .clip(shape)
+                .background(color)
+                .border(1.dp, if (showBorder) borderColor else Color.Transparent, shape),
+            contentAlignment = Alignment.Center,
+            content = content
+        )
+        if (slot.trailing > 0f) Spacer(Modifier.weight(slot.trailing))
+    }
+}
+
+/**
+ * True when the finger lifts near where it went down. A small slide still types the key;
+ * only a long slide away cancels it.
+ */
+private suspend fun AwaitPointerEventScope.awaitKeyRelease(
+    down: PointerInputChange,
+    cancelPx: Float
+): Boolean {
+    while (true) {
+        val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: return false
+        if (change.changedToUpIgnoreConsumed()) {
+            change.consume()
+            return (change.position - down.position).getDistance() <= cancelPx
+        }
+        if (!change.pressed) return false
+        change.consume()
     }
 }
 
 @Composable
 private fun StandardTactileKey(
-    spec: KeySpec,
+    slot: KeySlot,
     modifier: Modifier,
     config: ImeConfig,
     palette: ImeThemePalette,
@@ -1035,6 +1145,7 @@ private fun StandardTactileKey(
     keyPage: KeyPage,
     onKeyTap: (KeySpec, Boolean) -> Unit
 ) {
+    val spec = slot.spec
     val currentOnKeyTap by rememberUpdatedState(onKeyTap)
     var isPressed by remember { mutableStateOf(false) }
 
@@ -1050,87 +1161,86 @@ private fun StandardTactileKey(
         else -> palette.alphaKeyContainer
     }
     val bgColor = if (isPressed) palette.actionKeyContainer.copy(alpha = 0.55f) else baseContainer
-    val borderColor = if (config.showKeyBorders) palette.keyBorder else Color.Transparent
-    val shape = RoundedCornerShape(7.dp)
 
     Box(
-        modifier = modifier
-            .clip(shape)
-            .background(bgColor)
-            .border(1.dp, borderColor, shape)
-            .pointerInput(spec.primary, config.longPressDelayMs) {
-                detectTapGestures(
-                    onPress = {
-                        isPressed = true
-                        var longTriggered = false
-                        val releasedBeforeTimeout = withTimeoutOrNull(
-                            config.longPressDelayMs.toLong()
-                        ) {
-                            tryAwaitRelease()
-                        }
-                        if (releasedBeforeTimeout == null) {
-                            longTriggered = true
-                            currentOnKeyTap(spec, true)
-                            tryAwaitRelease()
-                        } else if (releasedBeforeTimeout && !longTriggered) {
-                            currentOnKeyTap(spec, false)
-                        }
-                        isPressed = false
+        modifier = modifier.pointerInput(spec, config.longPressDelayMs) {
+            val cancelPx = 80.dp.toPx()
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                down.consume()
+                isPressed = true
+                try {
+                    val released = withTimeoutOrNull(config.longPressDelayMs.toLong()) {
+                        awaitKeyRelease(down, cancelPx)
                     }
-                )
-            },
-        contentAlignment = Alignment.Center
+                    if (released == null) {
+                        currentOnKeyTap(spec, true)
+                        awaitKeyRelease(down, cancelPx)
+                    } else if (released) {
+                        currentOnKeyTap(spec, false)
+                    }
+                } finally {
+                    isPressed = false
+                }
+            }
+        }
     ) {
-        when (spec.role) {
-            KeyRole.ENTER -> {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Filled.KeyboardReturn,
-                    contentDescription = "Enter",
-                    tint = palette.actionKeyLabel,
-                    modifier = Modifier.size(20.dp)
-                )
-            }
-
-            KeyRole.SHIFT -> {
-                val shiftLabel = when (shiftState) {
-                    ShiftState.LOWER -> "⇧"
-                    ShiftState.SHIFTED -> "⬆"
-                    ShiftState.CAPS_LOCK -> "⇪"
-                }
-                Text(
-                    text = shiftLabel,
-                    color = palette.keyLabelPrimary,
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.Bold
-                )
-            }
-
-            else -> {
-                val displayPrimary = if (keyPage == KeyPage.ALPHA &&
-                    spec.role == KeyRole.ALPHA &&
-                    shiftState != ShiftState.LOWER
-                ) {
-                    spec.primary.uppercase()
-                } else {
-                    spec.primary
-                }
-
-                Text(
-                    text = displayPrimary,
-                    color = palette.keyLabelPrimary,
-                    fontSize = if (displayPrimary.length > 1) 12.sp else 17.sp,
-                    fontWeight = FontWeight.Medium
-                )
-
-                if (config.showSecondaryHints && spec.secondary != null) {
-                    Text(
-                        text = spec.secondary,
-                        color = palette.keyLabelSecondary,
-                        fontSize = 9.sp,
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(top = 2.dp, end = 4.dp)
+        KeyFace(slot, bgColor, config.showKeyBorders, palette.keyBorder) {
+            when (spec.role) {
+                KeyRole.ENTER -> {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.KeyboardReturn,
+                        contentDescription = "Enter",
+                        tint = palette.actionKeyLabel,
+                        modifier = Modifier.size(22.dp)
                     )
+                }
+
+                KeyRole.SHIFT -> {
+                    val shiftLabel = when (shiftState) {
+                        ShiftState.LOWER -> "⇧"
+                        ShiftState.SHIFTED -> "⬆"
+                        ShiftState.CAPS_LOCK -> "⇪"
+                    }
+                    Text(
+                        text = shiftLabel,
+                        color = palette.keyLabelPrimary,
+                        fontSize = 19.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+
+                else -> {
+                    val displayPrimary = if (keyPage == KeyPage.ALPHA &&
+                        spec.role == KeyRole.ALPHA &&
+                        shiftState != ShiftState.LOWER
+                    ) {
+                        spec.primary.uppercase()
+                    } else {
+                        spec.primary
+                    }
+
+                    Text(
+                        text = displayPrimary,
+                        color = palette.keyLabelPrimary,
+                        fontSize = if (displayPrimary.length > 1) {
+                            13.sp
+                        } else {
+                            (config.keyHeightDp * 0.38f).coerceIn(17f, 23f).sp
+                        },
+                        fontWeight = FontWeight.Medium
+                    )
+
+                    if (config.showSecondaryHints && spec.secondary != null) {
+                        Text(
+                            text = spec.secondary,
+                            color = palette.keyLabelSecondary,
+                            fontSize = 10.sp,
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(top = 2.dp, end = 4.dp)
+                        )
+                    }
                 }
             }
         }
@@ -1139,7 +1249,7 @@ private fun StandardTactileKey(
 
 @Composable
 private fun SpacebarTrackpadKey(
-    spec: KeySpec,
+    slot: KeySlot,
     modifier: Modifier,
     config: ImeConfig,
     palette: ImeThemePalette,
@@ -1153,68 +1263,76 @@ private fun SpacebarTrackpadKey(
     val currentOnMove by rememberUpdatedState(onMoveCursor)
     val currentOnTap by rememberUpdatedState(onTapSpace)
     val currentExtend by rememberUpdatedState(extendSelection)
+    val currentOnHaptic by rememberUpdatedState(onHapticTick)
 
     var isTracking by remember { mutableStateOf(false) }
-    val shape = RoundedCornerShape(7.dp)
-    val borderColor = if (config.showKeyBorders) palette.keyBorder else Color.Transparent
 
     Box(
         modifier = modifier
-            .clip(shape)
-            .background(
-                if (isTracking) palette.actionKeyContainer.copy(alpha = 0.40f)
-                else palette.alphaKeyContainer
-            )
-            .border(1.dp, borderColor, shape)
-            .pointerInput(Unit) {
-                detectTapGestures(onTap = { currentOnTap() })
-            }
-            .then(
-                if (config.spacebarTrackpadEnabled) {
-                    Modifier.pointerInput(stepPx) {
-                        var accumPx = 0f
-                        detectHorizontalDragGestures(
-                            onDragStart = {
-                                accumPx = 0f
-                                isTracking = true
-                            },
-                            onDragEnd = {
-                                accumPx = 0f
-                                isTracking = false
-                            },
-                            onDragCancel = {
-                                accumPx = 0f
-                                isTracking = false
-                            },
-                            onHorizontalDrag = { change, dragAmount ->
-                                change.consume()
-                                accumPx += dragAmount
-                                val steps = (accumPx / stepPx).toInt()
-                                if (steps != 0) {
-                                    accumPx -= steps * stepPx
-                                    onHapticTick()
-                                    currentOnMove(steps, currentExtend)
-                                }
+            .semantics { contentDescription = "Space" }
+            .pointerInput(config.spacebarTrackpadEnabled, stepPx) {
+            // A deliberate slide starts the trackpad; a wobbly tap still types a space.
+            val startPx = 24.dp.toPx()
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                down.consume()
+                var dragging = false
+                var lastX = down.position.x
+                var accumPx = 0f
+                try {
+                    while (true) {
+                        val change = awaitPointerEvent().changes
+                            .firstOrNull { it.id == down.id } ?: break
+                        if (change.changedToUpIgnoreConsumed()) {
+                            change.consume()
+                            if (!dragging) currentOnTap()
+                            break
+                        }
+                        if (!change.pressed) break
+                        change.consume()
+                        if (!dragging && config.spacebarTrackpadEnabled &&
+                            abs(change.position.x - down.position.x) > startPx
+                        ) {
+                            dragging = true
+                            isTracking = true
+                            lastX = change.position.x
+                        }
+                        if (dragging) {
+                            accumPx += change.position.x - lastX
+                            lastX = change.position.x
+                            val steps = (accumPx / stepPx).toInt()
+                            if (steps != 0) {
+                                accumPx -= steps * stepPx
+                                currentOnHaptic()
+                                currentOnMove(steps, currentExtend)
                             }
-                        )
+                        }
                     }
-                } else {
-                    Modifier
+                } finally {
+                    isTracking = false
                 }
-            ),
-        contentAlignment = Alignment.Center
+            }
+        }
     ) {
-        Text(
-            text = if (isTracking) "◄  Trackpad  ►" else spec.primary,
-            color = palette.keyLabelSecondary,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.Medium
-        )
+        KeyFace(
+            slot,
+            if (isTracking) palette.actionKeyContainer.copy(alpha = 0.40f) else palette.alphaKeyContainer,
+            config.showKeyBorders,
+            palette.keyBorder
+        ) {
+            Text(
+                text = if (isTracking) "◄  Trackpad  ►" else slot.spec.primary,
+                color = palette.keyLabelSecondary,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium
+            )
+        }
     }
 }
 
 @Composable
 private fun BackspaceSwipeRepeatKey(
+    slot: KeySlot,
     modifier: Modifier,
     config: ImeConfig,
     palette: ImeThemePalette,
@@ -1225,6 +1343,8 @@ private fun BackspaceSwipeRepeatKey(
 ) {
     val density = LocalDensity.current
     val wordStepPx = with(density) { 26.dp.toPx() }
+    // Swipe-delete needs a deliberate slide, so a drifting thumb doesn't remove words.
+    val swipeStartPx = with(density) { 40.dp.toPx() }
 
     val currentOnBackspace by rememberUpdatedState(onBackspaceChar)
     val currentOnSwipeWords by rememberUpdatedState(onSwipeDeleteWords)
@@ -1233,31 +1353,20 @@ private fun BackspaceSwipeRepeatKey(
     var isPressedForRepeat by remember { mutableStateOf(false) }
     var isSwipingLeft by remember { mutableStateOf(false) }
     var activeWordCount by remember { mutableIntStateOf(0) }
+    val repeatAfterMs = maxOf(420L, config.longPressDelayMs + 100L)
 
     LaunchedEffect(isPressedForRepeat, isSwipingLeft) {
         if (isPressedForRepeat && !isSwipingLeft) {
-            delay(360L)
+            delay(repeatAfterMs)
             while (isActive && isPressedForRepeat && !isSwipingLeft) {
                 currentOnBackspace()
-                delay(55L)
+                delay(60L)
             }
         }
     }
 
-    val shape = RoundedCornerShape(7.dp)
-    val borderColor = if (config.showKeyBorders) palette.keyBorder else Color.Transparent
-
     Box(
         modifier = modifier
-            .clip(shape)
-            .background(
-                if (isPressedForRepeat || isSwipingLeft) {
-                    Color(0xFF7F1D1D)
-                } else {
-                    palette.modifierKeyContainer
-                }
-            )
-            .border(1.dp, borderColor, shape)
             .pointerInput(Unit) {
                 detectTapGestures(
                     onPress = {
@@ -1293,7 +1402,7 @@ private fun BackspaceSwipeRepeatKey(
                             },
                             onHorizontalDrag = { change, dragAmount ->
                                 totalDx += dragAmount
-                                if (totalDx < -wordStepPx * 0.65f) {
+                                if (isSwipingLeft || totalDx < -swipeStartPx) {
                                     change.consume()
                                     isSwipingLeft = true
                                     isPressedForRepeat = false
@@ -1310,23 +1419,29 @@ private fun BackspaceSwipeRepeatKey(
                 } else {
                     Modifier
                 }
-            ),
-        contentAlignment = Alignment.Center
+            )
     ) {
-        if (isSwipingLeft && activeWordCount > 0) {
-            Text(
-                text = "-${activeWordCount}w",
-                color = Color(0xFFFECACA),
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Bold
-            )
-        } else {
-            Icon(
-                imageVector = Icons.AutoMirrored.Filled.Backspace,
-                contentDescription = "Backspace",
-                tint = palette.keyLabelPrimary,
-                modifier = Modifier.size(19.dp)
-            )
+        KeyFace(
+            slot,
+            if (isPressedForRepeat || isSwipingLeft) Color(0xFF7F1D1D) else palette.modifierKeyContainer,
+            config.showKeyBorders,
+            palette.keyBorder
+        ) {
+            if (isSwipingLeft && activeWordCount > 0) {
+                Text(
+                    text = "-${activeWordCount}w",
+                    color = Color(0xFFFECACA),
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.Backspace,
+                    contentDescription = "Backspace",
+                    tint = palette.keyLabelPrimary,
+                    modifier = Modifier.size(21.dp)
+                )
+            }
         }
     }
 }

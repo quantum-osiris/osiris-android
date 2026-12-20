@@ -9,7 +9,7 @@ import android.widget.LinearLayout
 
 /**
  * Minimal host activity for IME end-to-end instrumentation: one ordinary text
- * field (id 1) and one password field (id 2).
+ * field (id 1), one password field (id 2) and one sentence field (id 3).
  *
  * Lives in the debug source set, not androidTest: instrumentation runs inside the
  * app's process (org.osiris.android), and an activity declared in the test APK
@@ -29,6 +29,13 @@ class TestInputActivity : Activity() {
         }
         root.addView(plain, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         root.addView(pwd, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        val sentences = EditText(this).apply {
+            id = 3
+            hint = "sentence field"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES or
+                InputType.TYPE_TEXT_FLAG_MULTI_LINE
+        }
+        root.addView(sentences, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         setContentView(root)
     }
 }

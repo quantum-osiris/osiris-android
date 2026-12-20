@@ -9,6 +9,10 @@
         <package android:name="com.osiris.edge.bridge" />
         <package android:name="org.osiris.android" />
         <package android:name="org.osiris.android.nexus" />
+        <!-- On-device dictation from the keyboard's mic key -->
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
     </queries>
 
     <!-- Minimal explicitly justified permissions (AT-SEC-08 / Android 17 API 37) -->

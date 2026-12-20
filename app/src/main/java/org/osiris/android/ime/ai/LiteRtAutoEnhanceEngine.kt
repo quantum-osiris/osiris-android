@@ -173,6 +173,11 @@ class LiteRtAutoEnhanceEngine(private val appContext: Context) {
     fun streamAutoEnhance(
         rawDraft: String,
         intent: EnhanceIntent
+    ): Flow<String> = streamWithSystemPrompt(rawDraft, intent.systemPrompt)
+
+    fun streamWithSystemPrompt(
+        rawDraft: String,
+        systemPrompt: String
     ): Flow<String> = channelFlow {
         val sanitized = Sys021TextSanitizer.sanitize(rawDraft).cleanText.trim()
         require(sanitized.isNotEmpty()) { "Select or type text before running Auto Enhance." }
@@ -183,7 +188,7 @@ class LiteRtAutoEnhanceEngine(private val appContext: Context) {
                 ?: throw IllegalStateException(currentStatus.diagnostic)
 
             val convConfig = ConversationConfig(
-                systemInstruction = Contents.of(intent.systemPrompt),
+                systemInstruction = Contents.of(systemPrompt),
                 samplerConfig = SamplerConfig(
                     topK = 20,
                     topP = 0.90,

@@ -53,7 +53,8 @@ enum class SplitLayoutMode(val label: String) {
 enum class KeyHeightScale(val label: String, val dp: Int) {
     COMPACT("Compact 40dp", 40),
     NORMAL("Normal 46dp", 46),
-    TALL("Tall 52dp", 52);
+    TALL("Tall 52dp", 52),
+    EXTRA_TALL("Extra tall 60dp", 60);
 
     companion object {
         fun fromName(raw: String?): KeyHeightScale =
@@ -187,6 +188,12 @@ data class ImeConfig(
     val longPressDelayMs: Int = 240,
     val spacebarTrackpadEnabled: Boolean = true,
     val backspaceSwipeDeleteEnabled: Boolean = true,
+    /** Fix clear typos when a word is finished (never in secret, address or terminal fields). */
+    val autoCorrectEnabled: Boolean = true,
+    /** Capitalize the first letter of a sentence when the field asks for it. */
+    val autoCapsEnabled: Boolean = true,
+    /** Two spaces after a word type a period. */
+    val doubleSpacePeriodEnabled: Boolean = true,
     val themePreset: ImeThemePreset = ImeThemePreset.OSIRIS_CYAN_SLATE,
     val allowVerifiedTermuxRawInput: Boolean = true,
     val allowTermuxNoPersonalizedFlag: Boolean = true,
@@ -210,7 +217,7 @@ data class ImeConfig(
         const val MAX_HAPTIC_MS = 40
 
         const val MIN_LONG_PRESS_MS = 150
-        const val MAX_LONG_PRESS_MS = 350
+        const val MAX_LONG_PRESS_MS = 600
         const val DEFAULT_LONG_PRESS_MS = 200
 
         const val SNIPPET_SEPARATOR = "\u0001"
@@ -239,6 +246,9 @@ object ImeConfigCodec {
         const val LONG_PRESS_DELAY_MS = "long_press_delay_ms"
         const val SPACEBAR_TRACKPAD = "spacebar_trackpad_enabled"
         const val BACKSPACE_SWIPE_DELETE = "backspace_swipe_delete_enabled"
+        const val AUTO_CORRECT = "auto_correct_enabled"
+        const val AUTO_CAPS = "auto_caps_enabled"
+        const val DOUBLE_SPACE_PERIOD = "double_space_period_enabled"
         const val THEME_PRESET = "theme_preset"
         const val ALLOW_TERMUX_RAW = "allow_verified_termux_raw_input"
         const val ALLOW_TERMUX_NO_PERSONALIZED = "allow_termux_no_personalized"
@@ -279,6 +289,9 @@ object ImeConfigCodec {
                 .coerceIn(ImeConfig.MIN_LONG_PRESS_MS, ImeConfig.MAX_LONG_PRESS_MS),
             spacebarTrackpadEnabled = bool(Keys.SPACEBAR_TRACKPAD, true),
             backspaceSwipeDeleteEnabled = bool(Keys.BACKSPACE_SWIPE_DELETE, true),
+            autoCorrectEnabled = bool(Keys.AUTO_CORRECT, true),
+            autoCapsEnabled = bool(Keys.AUTO_CAPS, true),
+            doubleSpacePeriodEnabled = bool(Keys.DOUBLE_SPACE_PERIOD, true),
             themePreset = ImeThemePreset.fromName(str(Keys.THEME_PRESET)),
             allowVerifiedTermuxRawInput = bool(Keys.ALLOW_TERMUX_RAW, true),
             allowTermuxNoPersonalizedFlag = bool(Keys.ALLOW_TERMUX_NO_PERSONALIZED, true),
@@ -308,6 +321,9 @@ object ImeConfigCodec {
         put(Keys.LONG_PRESS_DELAY_MS, config.longPressDelayMs)
         put(Keys.SPACEBAR_TRACKPAD, config.spacebarTrackpadEnabled)
         put(Keys.BACKSPACE_SWIPE_DELETE, config.backspaceSwipeDeleteEnabled)
+        put(Keys.AUTO_CORRECT, config.autoCorrectEnabled)
+        put(Keys.AUTO_CAPS, config.autoCapsEnabled)
+        put(Keys.DOUBLE_SPACE_PERIOD, config.doubleSpacePeriodEnabled)
         put(Keys.THEME_PRESET, config.themePreset.name)
         put(Keys.ALLOW_TERMUX_RAW, config.allowVerifiedTermuxRawInput)
         put(Keys.ALLOW_TERMUX_NO_PERSONALIZED, config.allowTermuxNoPersonalizedFlag)
@@ -373,6 +389,7 @@ class ImePreferencesRepository(context: Context) {
     fun setKeyHeightDp(dp: Int) = setKeyHeightScale(
         when {
             dp <= KeyHeightScale.COMPACT.dp -> KeyHeightScale.COMPACT
+            dp >= KeyHeightScale.EXTRA_TALL.dp -> KeyHeightScale.EXTRA_TALL
             dp >= KeyHeightScale.TALL.dp -> KeyHeightScale.TALL
             else -> KeyHeightScale.NORMAL
         }
@@ -422,6 +439,15 @@ class ImePreferencesRepository(context: Context) {
 
     fun setBackspaceSwipeDeleteEnabled(enabled: Boolean) =
         write { putBoolean(ImeConfigCodec.Keys.BACKSPACE_SWIPE_DELETE, enabled) }
+
+    fun setAutoCorrectEnabled(enabled: Boolean) =
+        write { putBoolean(ImeConfigCodec.Keys.AUTO_CORRECT, enabled) }
+
+    fun setAutoCapsEnabled(enabled: Boolean) =
+        write { putBoolean(ImeConfigCodec.Keys.AUTO_CAPS, enabled) }
+
+    fun setDoubleSpacePeriodEnabled(enabled: Boolean) =
+        write { putBoolean(ImeConfigCodec.Keys.DOUBLE_SPACE_PERIOD, enabled) }
 
     fun setThemePreset(preset: ImeThemePreset) =
         write { putString(ImeConfigCodec.Keys.THEME_PRESET, preset.name) }

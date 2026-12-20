@@ -41,6 +41,7 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -48,6 +49,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import org.osiris.android.ime.ai.AiAction
 import org.osiris.android.ime.ai.AiBackendRouter
 import org.osiris.android.ime.ai.EnhanceIntent
 import org.osiris.android.ime.ai.LiteRtAutoEnhanceEngine
@@ -65,6 +67,9 @@ import org.osiris.android.ime.prefs.AiBackendMode
 import org.osiris.android.ime.prefs.ImeThemePalette
 import org.osiris.android.ime.privacy.PrivacyDecision
 
+/** Longest text the ✨ actions send at once. */
+const val MAX_AI_SOURCE_CHARS = 6_000
+
 data class ReviewedDiffProposal(
     val originalText: String,
     val proposedText: String,
@@ -78,7 +83,13 @@ data class ReviewedDiffProposal(
     // ACT-08: staleness anchors — a proposal may only be inserted while the
     // editor session and host app are unchanged since dispatch.
     val sessionId: Long = 0L,
-    val targetPackage: String = ""
+    val targetPackage: String = "",
+    /** The selected text (or whole field) exactly as it was when sent. */
+    val sourceAtDispatch: String = "",
+    /** Offset of the extracted text within the editor; selection indices are relative to it. */
+    val startOffset: Int = 0,
+    /** Set for the ✨ panel's actions. */
+    val action: AiAction? = null
 )
 
 /** ACT-08: pure staleness check (unit-testable, no Android deps). */
@@ -139,6 +150,132 @@ class DualSubstrateHudController(
     }
 
     private var activeJob: Job? = null
+
+    /**
+     * The ✨ panel: run [action] on the selection, or on the whole field. Runs on the phone when a
+     * model is installed; otherwise on the PC, after a second tap confirms sending the text there.
+     */
+    fun submitAiAction(ic: InputConnection?, privacyDecision: PrivacyDecision, action: AiAction) {
+        if (privacyDecision.bypass || !privacyDecision.aiAndLoopbackAllowed) {
+            _state.update { it.copy(errorBanner = "Blocked: zero-telemetry privacy shield active.") }
+            return
+        }
+        if (ic == null) return
+        val extracted = ic.getExtractedText(ExtractedTextRequest(), 0)
+        val selection = ic.getSelectedText(0)?.toString().orEmpty()
+        val hasSelection = selection.isNotBlank()
+        val source = if (hasSelection) selection else extracted?.text?.toString().orEmpty()
+        val sanitized = Sys021TextSanitizer.sanitize(source).cleanText.trim()
+        if (sanitized.isEmpty()) {
+            _state.update { it.copy(errorBanner = "Select or type some text first.") }
+            return
+        }
+        if (sanitized.length > MAX_AI_SOURCE_CHARS) {
+            _state.update { it.copy(errorBanner = "That's a lot of text. Select a shorter passage.") }
+            return
+        }
+
+        val onDevice = _state.value.modelStatus.ready
+        val destination =
+            if (onDevice) SubstrateTarget.ALPHA_ON_DEVICE else SubstrateTarget.BETA_WORKSTATION_8790
+        val mode = "ai:${action.name}"
+        val gate = offHandsetGate.check(mode, destination, privacyDecision.targetPackage, sessionCounter.get())
+        if (gate == OffHandsetConfirmGate.Outcome.NEEDS_CONFIRMATION) {
+            _state.update {
+                it.copy(
+                    activeDiff = null,
+                    errorBanner = "This sends your text to your PC (β:8790). " +
+                        "Tap ${action.label} again to send it.",
+                    pendingOffHandsetConfirm = mode
+                )
+            }
+            return
+        }
+
+        val selStart = extracted?.selectionStart?.coerceAtLeast(0) ?: 0
+        val selEnd = extracted?.selectionEnd?.coerceAtLeast(0) ?: 0
+        val proposal = ReviewedDiffProposal(
+            originalText = sanitized,
+            proposedText = "",
+            selectionStart = minOf(selStart, selEnd),
+            selectionEnd = maxOf(selStart, selEnd),
+            hadExplicitSelection = hasSelection,
+            sessionId = sessionCounter.get(),
+            targetPackage = privacyDecision.targetPackage,
+            isStreaming = true,
+            sourceBadge = if (onDevice) "On this phone" else "On your PC",
+            receiptHashPrefix = "",
+            sourceAtDispatch = source,
+            startOffset = extracted?.startOffset?.coerceAtLeast(0) ?: 0,
+            action = action
+        )
+        _state.update { it.copy(errorBanner = null, pendingOffHandsetConfirm = null, activeDiff = proposal) }
+
+        activeJob?.cancel()
+        activeJob = scope.launch {
+            try {
+                fun mint(text: String) = receiptLedger.mintReceipt(
+                    surfaceTrust = privacyDecision.surfaceTrust,
+                    targetPackage = privacyDecision.targetPackage,
+                    selectionStart = proposal.selectionStart,
+                    selectionEnd = proposal.selectionEnd,
+                    mode = mode,
+                    sanitizedPayloadText = text
+                )
+                var hashPrefix = ""
+                val result = if (onDevice) {
+                    hashPrefix = mint(sanitized).eventHash.take(12)
+                    var last = ""
+                    liteRtEngine.streamWithSystemPrompt(sanitized, action.systemPrompt).collect { partial ->
+                        last = partial
+                        _state.update { it.copy(activeDiff = it.activeDiff?.copy(proposedText = partial)) }
+                    }
+                    last
+                } else {
+                    AiAction.splitForLineKeeping(sanitized, action).map { line ->
+                        if (line.isBlank()) {
+                            line
+                        } else {
+                            val receipt = mint(line)
+                            hashPrefix = receipt.eventHash.take(12)
+                            dispatcher.dispatchBeta8790Enhance(
+                                cleanPrompt = line,
+                                intentName = "AI_${action.name}",
+                                receipt = receipt,
+                                preset = action.preset,
+                                instruction = action.instruction
+                            ).trim()
+                        }
+                    }.joinToString("\n")
+                }
+                _state.update {
+                    it.copy(
+                        activeDiff = proposal.copy(
+                            proposedText = result.trim(),
+                            isStreaming = false,
+                            receiptHashPrefix = hashPrefix
+                        )
+                    )
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (err: Throwable) {
+                _state.update {
+                    it.copy(
+                        activeDiff = null,
+                        errorBanner = if (err is java.net.ConnectException) {
+                            "Can't reach your PC. Plug in the USB cable and check the PC is on."
+                        } else {
+                            err.message ?: "${action.label} failed"
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    /** Drop the current proposal or cancel the running one. */
+    fun discardProposal() = clearEphemeralBuffers()
 
     fun refreshLoopbackAndModelHealth() {
         scope.launch {
@@ -258,6 +395,8 @@ class DualSubstrateHudController(
                                 selectionStart = minSel,
                                 selectionEnd = maxSel,
                                 hadExplicitSelection = hasSelection,
+                                sourceAtDispatch = sourceDraft,
+                                startOffset = extracted?.startOffset?.coerceAtLeast(0) ?: 0,
                                     sessionId = dispatchSession,
                                     targetPackage = dispatchPackage,                                isStreaming = true,
                                 sourceBadge = "β:8790 ADVANCE",
@@ -288,6 +427,8 @@ class DualSubstrateHudController(
                                 selectionStart = minSel,
                                 selectionEnd = maxSel,
                                 hadExplicitSelection = hasSelection,
+                                sourceAtDispatch = sourceDraft,
+                                startOffset = extracted?.startOffset?.coerceAtLeast(0) ?: 0,
                                     sessionId = dispatchSession,
                                     targetPackage = dispatchPackage,                                isStreaming = false,
                                 sourceBadge = "β:8790 (k=${finalStep.iteration}/3)",
@@ -326,6 +467,8 @@ class DualSubstrateHudController(
                                         selectionStart = minSel,
                                         selectionEnd = maxSel,
                                         hadExplicitSelection = hasSelection,
+                                        sourceAtDispatch = sourceDraft,
+                                        startOffset = extracted?.startOffset?.coerceAtLeast(0) ?: 0,
                                         sessionId = dispatchSession,
                                         targetPackage = dispatchPackage,
                                         isStreaming = true,
@@ -344,6 +487,13 @@ class DualSubstrateHudController(
                             _state.update { cur ->
                                 cur.copy(activeDiff = cur.activeDiff?.copy(isStreaming = false))
                             }
+                        } else if (!_state.value.health.alphaHud8765Listening) {
+                            _state.update {
+                                it.copy(
+                                    errorBanner = "No on-device model is installed. Tap the substrate " +
+                                        "pill to use your PC (β:8790), or use the ✨ actions."
+                                )
+                            }
                         } else {
                             val fallbackText = dispatcher.dispatchAlpha8765Enhance(
                                 cleanPrompt = sanitized,
@@ -359,6 +509,8 @@ class DualSubstrateHudController(
                                         selectionStart = minSel,
                                         selectionEnd = maxSel,
                                         hadExplicitSelection = hasSelection,
+                                        sourceAtDispatch = sourceDraft,
+                                        startOffset = extracted?.startOffset?.coerceAtLeast(0) ?: 0,
                                         sessionId = dispatchSession,
                                         targetPackage = dispatchPackage,
                                         isStreaming = false,
@@ -385,6 +537,8 @@ class DualSubstrateHudController(
                                     selectionStart = minSel,
                                     selectionEnd = maxSel,
                                     hadExplicitSelection = hasSelection,
+                                    sourceAtDispatch = sourceDraft,
+                                    startOffset = extracted?.startOffset?.coerceAtLeast(0) ?: 0,
                                         sessionId = dispatchSession,
                                         targetPackage = dispatchPackage,                                    isStreaming = false,
                                     sourceBadge = "α:8765 LOOPBACK",
@@ -419,6 +573,8 @@ class DualSubstrateHudController(
                                     selectionStart = minSel,
                                     selectionEnd = maxSel,
                                     hadExplicitSelection = hasSelection,
+                                    sourceAtDispatch = sourceDraft,
+                                    startOffset = extracted?.startOffset?.coerceAtLeast(0) ?: 0,
                                         sessionId = dispatchSession,
                                         targetPackage = dispatchPackage,                                    isStreaming = false,
                                     sourceBadge = "β:8790 RTX-5070Ti",
@@ -445,6 +601,8 @@ class DualSubstrateHudController(
                                     selectionStart = minSel,
                                     selectionEnd = maxSel,
                                     hadExplicitSelection = hasSelection,
+                                    sourceAtDispatch = sourceDraft,
+                                    startOffset = extracted?.startOffset?.coerceAtLeast(0) ?: 0,
                                         sessionId = dispatchSession,
                                         targetPackage = dispatchPackage,                                    isStreaming = false,
                                     sourceBadge = "☁ ${provider.name}",
@@ -490,11 +648,21 @@ class DualSubstrateHudController(
             return
         }
         val commitText = Sys021TextSanitizer.sanitizeForCommit(proposal.proposedText, terminalContext)
+        if (ic != null && proposal.sourceAtDispatch.isNotEmpty() && !sourceUnchanged(ic, proposal)) {
+            // Never overwrite text typed or changed after it was sent.
+            _state.update {
+                it.copy(errorBanner = "The text changed after it was sent, so nothing was replaced.")
+            }
+            return
+        }
         if (ic != null) {
             ic.beginBatchEdit()
             try {
                 if (proposal.hadExplicitSelection && proposal.selectionEnd > proposal.selectionStart) {
-                    ic.setSelection(proposal.selectionStart, proposal.selectionEnd)
+                    ic.setSelection(
+                        proposal.startOffset + proposal.selectionStart,
+                        proposal.startOffset + proposal.selectionEnd
+                    )
                 } else if (proposal.originalText.isNotEmpty()) {
                     val cur = ic.getExtractedText(ExtractedTextRequest(), 0)
                     val len = cur?.text?.length ?: 0
@@ -506,6 +674,16 @@ class DualSubstrateHudController(
             }
         }
         clearEphemeralBuffers()
+    }
+
+    private fun sourceUnchanged(ic: InputConnection, proposal: ReviewedDiffProposal): Boolean {
+        val now = ic.getExtractedText(ExtractedTextRequest(), 0)?.text?.toString() ?: return false
+        return if (proposal.hadExplicitSelection) {
+            proposal.selectionEnd <= now.length &&
+                now.substring(proposal.selectionStart, proposal.selectionEnd) == proposal.sourceAtDispatch
+        } else {
+            now == proposal.sourceAtDispatch
+        }
     }
 
     fun clearEphemeralBuffers() {
