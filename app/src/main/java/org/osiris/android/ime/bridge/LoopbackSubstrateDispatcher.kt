@@ -1,18 +1,23 @@
 package org.osiris.android.ime.bridge
 
+import android.content.Context
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import org.json.JSONObject
+import org.osiris.android.execution.BetaClientRequestSigner
+import org.osiris.android.execution.BrokerEd25519Crypto
 import org.osiris.android.execution.DefaultFixedLengthLoopbackPoster
 import org.osiris.android.execution.FixedLengthLoopbackPoster
 import org.osiris.android.execution.LoopbackHttpResult
+import org.osiris.android.execution.SignedBetaLoopbackPoster
 import org.osiris.android.ime.governance.GovernancePolicyException
 import org.osiris.android.ime.governance.Rfc8785Jcs
 import org.osiris.android.ime.governance.Sys021EvidenceReceipt
 import org.osiris.android.ime.governance.Sys021TextSanitizer
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -112,6 +117,13 @@ data class DispatchTiming(
 )
 
 private val BETA_JSON = Json { ignoreUnknownKeys = true }
+
+/** The poster the keyboard uses: Node Beta requests signed with this app's client key. */
+fun signedBetaPoster(context: Context): FixedLengthLoopbackPoster {
+    val storage = context.createDeviceProtectedStorageContext() ?: context
+    val key = BrokerEd25519Crypto.loadOrCreate(File(storage.filesDir, "keys/osiris_broker_client_ed25519.key"))
+    return SignedBetaLoopbackPoster(BetaClientRequestSigner(key))
+}
 
 class LoopbackSubstrateDispatcher(
     private val betaPoster: FixedLengthLoopbackPoster = DefaultFixedLengthLoopbackPoster

@@ -43,6 +43,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import org.osiris.android.ime.ai.LiteRtAutoEnhanceEngine
 import org.osiris.android.ime.bridge.LoopbackSubstrateDispatcher
+import org.osiris.android.ime.bridge.signedBetaPoster
 import org.osiris.android.ime.clipboard.EncryptedClipboardRepository
 import org.osiris.android.ime.clipboard.osirisClipboardDataStore
 import org.osiris.android.ime.cloud.CloudFrontierClient
@@ -51,9 +52,6 @@ import org.osiris.android.ime.governance.SovereignEd25519Vault
 import org.osiris.android.ime.governance.Sys021ReceiptLedger
 import org.osiris.android.ime.hud.DualSubstrateHudController
 import org.osiris.android.app.broker.BrokerAiRuntime
-import org.osiris.android.execution.BetaClientRequestSigner
-import org.osiris.android.execution.BrokerEd25519Crypto
-import org.osiris.android.execution.SignedBetaLoopbackPoster
 import org.osiris.android.ime.prefs.ImeConfig
 import org.osiris.android.ime.prefs.ImeLayoutMode
 import org.osiris.android.ime.prefs.ImePreferencesRepository
@@ -155,19 +153,8 @@ class OsirisSmartKeyboardService :
         receiptLedger = Sys021ReceiptLedger(applicationContext, ed25519Vault)
         // Phase-4: the LiteRT-LM engine lives inside the broker process, not the IME view tree
         liteRtEngine = BrokerAiRuntime.getOrCreate(applicationContext)
-        // ACT-03: β:8790 worker requires SEC-010 signed client auth; reuse the
-        // broker's pinned Ed25519 client key via the qualified :execution poster.
-        val brokerStorageCtx = applicationContext.createDeviceProtectedStorageContext()
-            ?: applicationContext
-        loopbackDispatcher = LoopbackSubstrateDispatcher(
-            betaPoster = SignedBetaLoopbackPoster(
-                BetaClientRequestSigner(
-                    BrokerEd25519Crypto.loadOrCreate(
-                        java.io.File(brokerStorageCtx.filesDir, "keys/osiris_broker_client_ed25519.key")
-                    )
-                )
-            )
-        )
+        // ACT-03: β:8790 worker requires SEC-010 signed client auth.
+        loopbackDispatcher = LoopbackSubstrateDispatcher(betaPoster = signedBetaPoster(applicationContext))
         apiKeyVault = SovereignApiKeyVault(applicationContext)
         cloudClient = CloudFrontierClient(apiKeyVault)
         hudController = DualSubstrateHudController(
