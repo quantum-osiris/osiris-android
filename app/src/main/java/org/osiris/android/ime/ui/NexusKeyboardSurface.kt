@@ -158,6 +158,7 @@ interface KeyboardActionListener {
     fun onSwapOneHandedSide(toRight: Boolean)
     fun onToggleManualBypassShield()
     fun onHapticTick(strong: Boolean = false)
+    fun onSendSpecialKey(keyCode: Int, ctrl: Boolean = false) {}
 }
 
 private object SamsungFoldKeyMaps {
@@ -297,6 +298,8 @@ fun NexusKeyboardSurface(
     var keyPage by remember { mutableStateOf(KeyPage.ALPHA) }
     var lastShiftTapMs by remember { mutableStateOf(0L) }
     var showToolDrawer by remember { mutableStateOf(true) }
+    var selectedDeckTab by remember { mutableStateOf(NexusDeckTab.SUGGEST) }
+    var ctrlArmed by remember { mutableStateOf(false) }
 
     // Completion reads are gated: no reads in sensitive-bypass fields
     // (passwords, OTP, PIN), terminals, or while the completion bar is hidden.
@@ -403,7 +406,18 @@ fun NexusKeyboardSurface(
                 } else {
                     spec.primary
                 }
-                listener.onCommitText(out)
+                val ctrlKeyCode = if (ctrlArmed && out.length == 1) {
+                    NexusDeckCatalog.asciiLetterToKeyCode(out[0])
+                } else {
+                    null
+                }
+                if (ctrlKeyCode != null) {
+                    ctrlArmed = false
+                    listener.onSendSpecialKey(ctrlKeyCode, ctrl = true)
+                } else {
+                    ctrlArmed = false
+                    listener.onCommitText(out)
+                }
                 if (shiftState == ShiftState.SHIFTED && keyPage == KeyPage.ALPHA) {
                     shiftState = ShiftState.LOWER
                 }
@@ -532,21 +546,50 @@ fun NexusKeyboardSurface(
         }
 
         AnimatedVisibility(visible = showToolDrawer && !showAiPanel && !privacyDecision.bypass) {
-            ContextRibbonStrip(
-                palette = palette,
-                contextKind = contextKind,
-                config = config,
-                lexicon = lexicon,
-                composingPrefix = composingPrefix,
-                prevWord = prevWord,
-                onInsertToken = { token ->
-                    // Phase-3.3: snippets commit via commitText() WITHOUT trailing '\n'
+            NexusEngineeringDeckBar(
+                selectedTab = selectedDeckTab,
+                onSelectTab = {
                     listener.onHapticTick()
+                    selectedDeckTab = it
+                },
+                ctrlArmed = ctrlArmed,
+                onToggleCtrl = {
+                    listener.onHapticTick()
+                    ctrlArmed = !ctrlArmed
+                },
+                onSendKeyEvent = { code, withCtrl ->
+                    listener.onHapticTick()
+                    ctrlArmed = false
+                    listener.onSendSpecialKey(code, withCtrl)
+                },
+                onInsertText = { token ->
+                    listener.onHapticTick()
+                    ctrlArmed = false
                     listener.onCommitText(token)
                 },
-                onInsertCompletion = { prefix, word ->
-                    listener.onHapticTick()
-                    listener.onPickSuggestion(prefix, word)
+                privacyDecision = privacyDecision,
+                contextKind = contextKind,
+                activeMode = activeMode,
+                effectiveLayout = effectiveLayout,
+                palette = palette,
+                inputConnectionProvider = inputConnectionProvider,
+                suggestContent = {
+                    ContextRibbonStrip(
+                        palette = palette,
+                        contextKind = contextKind,
+                        config = config,
+                        lexicon = lexicon,
+                        composingPrefix = composingPrefix,
+                        prevWord = prevWord,
+                        onInsertToken = { token ->
+                            listener.onHapticTick()
+                            listener.onCommitText(token)
+                        },
+                        onInsertCompletion = { prefix, word ->
+                            listener.onHapticTick()
+                            listener.onPickSuggestion(prefix, word)
+                        }
+                    )
                 }
             )
         }

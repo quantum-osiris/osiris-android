@@ -155,16 +155,22 @@ class DualSubstrateHudController(
      * The ✨ panel: run [action] on the selection, or on the whole field. Runs on the phone when a
      * model is installed; otherwise on the PC, after a second tap confirms sending the text there.
      */
-    fun submitAiAction(ic: InputConnection?, privacyDecision: PrivacyDecision, action: AiAction) {
+    fun submitAiAction(
+        ic: InputConnection?,
+        privacyDecision: PrivacyDecision,
+        action: AiAction,
+        overrideSourceText: String? = null,
+    ) {
         if (privacyDecision.bypass || !privacyDecision.aiAndLoopbackAllowed) {
             _state.update { it.copy(errorBanner = "Blocked: zero-telemetry privacy shield active.") }
             return
         }
-        if (ic == null) return
-        val extracted = ic.getExtractedText(ExtractedTextRequest(), 0)
-        val selection = ic.getSelectedText(0)?.toString().orEmpty()
+        if (ic == null && overrideSourceText == null) return
+        val extracted = ic?.getExtractedText(ExtractedTextRequest(), 0)
+        val selection = ic?.getSelectedText(0)?.toString().orEmpty()
         val hasSelection = selection.isNotBlank()
-        val source = if (hasSelection) selection else extracted?.text?.toString().orEmpty()
+        val rawFieldSource = if (hasSelection) selection else extracted?.text?.toString().orEmpty()
+        val source = overrideSourceText ?: rawFieldSource
         val sanitized = Sys021TextSanitizer.sanitize(source).cleanText.trim()
         if (sanitized.isEmpty()) {
             _state.update { it.copy(errorBanner = "Select or type some text first.") }
@@ -205,7 +211,7 @@ class DualSubstrateHudController(
             isStreaming = true,
             sourceBadge = if (onDevice) "On this phone" else "On your PC",
             receiptHashPrefix = "",
-            sourceAtDispatch = source,
+            sourceAtDispatch = rawFieldSource,
             startOffset = extracted?.startOffset?.coerceAtLeast(0) ?: 0,
             action = action
         )

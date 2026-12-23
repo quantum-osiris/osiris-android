@@ -695,6 +695,31 @@ class OsirisSmartKeyboardService :
         )
     }
 
+    override fun onSendSpecialKey(keyCode: Int, ctrl: Boolean) {
+        val ic = currentInputConnection ?: return
+        lastCorrection = null
+        val now = android.os.SystemClock.uptimeMillis()
+        val meta = if (ctrl) KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON else 0
+        ic.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0, meta))
+        ic.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0, meta))
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        // Backbone / physical controller shortcut: R2 or Mode/Select + Y launches HORUS Mission handoff
+        if (event != null && !privacyDecisionFlow.value.bypass) {
+            if (keyCode == KeyEvent.KEYCODE_BUTTON_MODE) {
+                val txt = org.osiris.android.ime.ui.HorusAppHandoff.extractEditorOrSelection(currentInputConnection)
+                org.osiris.android.ime.ui.HorusAppHandoff.launch(this, privacyDecisionFlow.value, "missions", txt)
+                return true
+            }
+            if (keyCode == KeyEvent.KEYCODE_BUTTON_SELECT) {
+                onToggleVoice()
+                return true
+            }
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
     private fun findNthWordStartBackward(text: String, fromIndex: Int, words: Int): Int {
         var idx = fromIndex.coerceIn(0, text.length)
         var remaining = words.coerceAtLeast(1)

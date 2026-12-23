@@ -79,6 +79,21 @@ fun AiActionsPanel(
                     controller.submitAiAction(inputConnectionProvider(), privacyDecision, action)
                 }
             }
+            PanelButton(label = "→ Task", palette = palette) {
+                val payload = proposal?.proposedText?.takeIf { it.isNotBlank() }
+                    ?: HorusAppHandoff.extractEditorOrSelection(inputConnectionProvider())
+                HorusAppHandoff.launch(context, privacyDecision, "missions", payload)
+            }
+            PanelButton(label = "→ Research", palette = palette) {
+                val payload = proposal?.proposedText?.takeIf { it.isNotBlank() }
+                    ?: HorusAppHandoff.extractEditorOrSelection(inputConnectionProvider())
+                HorusAppHandoff.launch(context, privacyDecision, "research", payload)
+            }
+            PanelButton(label = "→ ISIS", palette = palette) {
+                val payload = proposal?.proposedText?.takeIf { it.isNotBlank() }
+                    ?: HorusAppHandoff.extractEditorOrSelection(inputConnectionProvider())
+                HorusAppHandoff.launch(context, privacyDecision, "isis", payload)
+            }
             PanelButton(label = "✕", palette = palette) {
                 controller.discardProposal()
                 onClose()
@@ -115,7 +130,10 @@ fun AiActionsPanel(
                             .heightIn(max = 150.dp)
                             .verticalScroll(rememberScrollState())
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         if (proposal.isStreaming) {
                             PanelButton(label = "Cancel", palette = palette) {
                                 controller.discardProposal()
@@ -128,11 +146,22 @@ fun AiActionsPanel(
                                     terminalContext = false
                                 )
                             }
+                            PanelButton(label = "Advance ↻", palette = palette) {
+                                controller.submitAiAction(
+                                    ic = inputConnectionProvider(),
+                                    privacyDecision = privacyDecision,
+                                    action = AiAction.ADVANCE,
+                                    overrideSourceText = proposal.proposedText
+                                )
+                            }
+                            PanelButton(label = "→ Mission", palette = palette) {
+                                HorusAppHandoff.launch(context, privacyDecision, "missions", proposal.proposedText)
+                            }
                             PanelButton(label = "Copy", palette = palette) {
                                 val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE)
                                     as ClipboardManager
                                 clipboard.setPrimaryClip(
-                                    ClipData.newPlainText("OSIRIS", proposal.proposedText)
+                                    ClipData.newPlainText("HORUS", proposal.proposedText)
                                 )
                             }
                             PanelButton(label = "Discard", palette = palette) {
